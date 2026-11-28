@@ -9,7 +9,7 @@ was skipped or decided along the way.
 
 It is the shared evidence layer of [agentc00pr](https://github.com/jupyterj0nes/agentc00pr),
 [hivedump](https://github.com/jupyterj0nes/hivedump), [webfoot](https://github.com/jupyterj0nes/webfoot)
-and [exfilter](https://github.com/jupyterj0nes/exfilter), and the common home of the image
+and [leaktrail](https://github.com/jupyterj0nes/leaktrail), and the common home of the image
 reading that [masstin](https://github.com/jupyterj0nes/masstin), [faramir](https://github.com/jupyterj0nes/faramir),
 [caarea](https://github.com/jupyterj0nes/caarea) and [allymacb](https://github.com/jupyterj0nes/allymacb)
 each carry today (the VHD, VHDX and VMDK readers and the partition walk are ported from
