@@ -5,7 +5,7 @@ Every code evidencefs can record, with what it means and what to do about it. Th
 | Code | Meaning |
 |---|---|
 | `EF001_IMAGE_NOT_FOUND` | the image path does not exist or cannot be read; check the path and that the first segment (E01, .001, the VMDK descriptor) is the one given |
-| `EF002_IMAGE_UNKNOWN_FORMAT` | the file is not a disk image this crate knows (EWF, raw, split raw, VHD, VHDX, VMDK) by extension or by signature; if it is a raw dump with another extension, rename it to .raw or .dd |
+| `EF002_IMAGE_UNKNOWN_FORMAT` | the file is not a disk image this crate knows (EWF, raw, split raw, VHD, VHDX, VMDK, QCOW2) by extension or by signature; if it is a raw dump with another extension, rename it to .raw or .dd |
 | `EF003_IMAGE_SECONDARY_SEGMENT` | the file is a later segment of an image set (E02, .002, -s002.vmdk, -flat.vmdk); it was skipped because the first segment carries the whole set |
 | `EF004_IMAGE_OPEN` | the image exists but could not be opened; another process may hold it, or the permissions deny reading |
 | `EF005_IMAGE_READ` | a read inside the image failed; the file is truncated or the medium is failing, the bytes past that point are unreadable |

@@ -5,6 +5,7 @@
 //! lies, and returns an [`Image`] whose [`SharedReader`] hands every partition, shadow copy
 //! and file system reader a view of the same bytes without copying them.
 
+pub mod qcow2;
 pub mod split;
 pub mod vhd;
 pub mod vmdk;
@@ -20,7 +21,7 @@ use crate::error::{Error, Result};
 pub mod code {
     crate::codes! {
         IMAGE_NOT_FOUND = 1, "the image path does not exist or cannot be read; check the path and that the first segment (E01, .001, the VMDK descriptor) is the one given";
-        IMAGE_UNKNOWN_FORMAT = 2, "the file is not a disk image this crate knows (EWF, raw, split raw, VHD, VHDX, VMDK) by extension or by signature; if it is a raw dump with another extension, rename it to .raw or .dd";
+        IMAGE_UNKNOWN_FORMAT = 2, "the file is not a disk image this crate knows (EWF, raw, split raw, VHD, VHDX, VMDK, QCOW2) by extension or by signature; if it is a raw dump with another extension, rename it to .raw or .dd";
         IMAGE_SECONDARY_SEGMENT = 3, "the file is a later segment of an image set (E02, .002, -s002.vmdk, -flat.vmdk); it was skipped because the first segment carries the whole set";
         IMAGE_OPEN = 4, "the image exists but could not be opened; another process may hold it, or the permissions deny reading";
         IMAGE_READ = 5, "a read inside the image failed; the file is truncated or the medium is failing, the bytes past that point are unreadable";
@@ -185,6 +186,9 @@ pub enum ImageKind {
     Vhdx,
     /// VMware VMDK: descriptor, monolithic sparse or flat, split, streamOptimized.
     Vmdk,
+    /// QEMU QCOW2 (KVM / libvirt, Proxmox, OpenStack, Nutanix AHV), versions 2 and 3, with
+    /// its chain of backing files.
+    Qcow2,
 }
 
 impl ImageKind {
@@ -197,6 +201,7 @@ impl ImageKind {
             ImageKind::Vhd => "VHD",
             ImageKind::Vhdx => "VHDX",
             ImageKind::Vmdk => "VMDK",
+            ImageKind::Qcow2 => "QCOW2",
         }
     }
 }
@@ -250,7 +255,7 @@ fn lower_name(path: &Path) -> Option<String> {
 pub fn is_image_file(path: &Path) -> bool {
     let Some(filename) = lower_name(path) else { return false };
     let Some((_, ext)) = filename.rsplit_once('.') else { return false };
-    matches!(ext, "e01" | "ex01" | "l01" | "lx01" | "vmdk" | "vhd" | "vhdx" | "dd" | "raw" | "img" | "bin" | "aff4" | "qcow2" | "vdi")
+    matches!(ext, "e01" | "ex01" | "l01" | "lx01" | "vmdk" | "vhd" | "vhdx" | "dd" | "raw" | "img" | "bin" | "aff4" | "qcow2" | "qcow" | "vdi")
         || is_ewf_segment_ext(ext)
         || (ext.len() == 3 && ext.bytes().all(|b| b.is_ascii_digit()))
         || is_ewf_letter_segment(path)
@@ -291,6 +296,10 @@ pub fn is_primary_image_segment(path: &Path) -> bool {
     if filename.ends_with(".vhd") || filename.ends_with(".vhdx") {
         return true;
     }
+    // QEMU disks: one file each (an overlay reads its backing file by itself)
+    if filename.ends_with(".qcow2") || filename.ends_with(".qcow") {
+        return true;
+    }
     if filename.ends_with(".dd") || filename.ends_with(".raw") || filename.ends_with(".img") || filename.ends_with(".bin") || filename.ends_with(".001") {
         return true;
     }
@@ -326,6 +335,9 @@ pub fn sniff_image(path: &Path) -> Option<ImageKind> {
     if head.starts_with(b"conectix") {
         return Some(ImageKind::Vhd);
     }
+    if head.starts_with(qcow2::QCOW_MAGIC) {
+        return Some(ImageKind::Qcow2);
+    }
     // A VHD normally carries its footer at the end.
     let len = f.metadata().ok()?.len();
     if len >= 512 {
@@ -349,6 +361,7 @@ pub fn kind_by_extension(path: &Path) -> Option<ImageKind> {
         "vhd" => ImageKind::Vhd,
         "vhdx" => ImageKind::Vhdx,
         "vmdk" => ImageKind::Vmdk,
+        "qcow2" | "qcow" => ImageKind::Qcow2,
         "dd" | "raw" | "img" | "bin" => ImageKind::Raw,
         "001" => ImageKind::SplitRaw,
         _ => return None,
@@ -444,6 +457,13 @@ pub fn open_image(path: &Path) -> Result<Image> {
             let segs = r.extent_files();
             (Box::new(r), size, segs)
         }
+        ImageKind::Qcow2 => {
+            // the reader says why in words: encrypted, an overlay without its backing file,
+            // QCOW 1, a header that cannot be trusted
+            let r = qcow2::Qcow2Reader::open(&path.to_string_lossy()).map_err(|e| Error::recorded(code::IMAGE_OPEN, format!("{}: {e}", path.display())))?;
+            let size = r.total_size();
+            (Box::new(r), size, vec![path.to_path_buf()])
+        }
     };
     if size == 0 {
         return Err(Error::recorded(code::IMAGE_EMPTY, path.display().to_string()));
@@ -492,6 +512,9 @@ mod tests {
         assert_eq!(kind_by_extension(&p("a.VHDX")), Some(ImageKind::Vhdx));
         assert_eq!(kind_by_extension(&p("a.vhd")), Some(ImageKind::Vhd));
         assert_eq!(kind_by_extension(&p("a.vmdk")), Some(ImageKind::Vmdk));
+        assert_eq!(kind_by_extension(&p("vm-100-disk-0.QCOW2")), Some(ImageKind::Qcow2));
+        assert!(is_primary_image_segment(&p("vm-100-disk-0.qcow2")));
+        assert!(!is_secondary_image_segment(&p("vm-100-disk-0.qcow2")));
         assert_eq!(kind_by_extension(&p("a.001")), Some(ImageKind::SplitRaw));
         assert_eq!(kind_by_extension(&p("a.img")), Some(ImageKind::Raw));
         assert_eq!(kind_by_extension(&p("a.csv")), None);

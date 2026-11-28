@@ -1,7 +1,7 @@
 # evidencefs
 
 One reader for forensic evidence, in pure Rust. A disk image (E01, raw, split raw,
-VHD/VHDX, VMDK), a mounted volume, a Volume Shadow Copy, a triage package (KAPE,
+VHD/VHDX, VMDK, QCOW2), a mounted volume, a Volume Shadow Copy, a triage package (KAPE,
 Velociraptor, CyLR, UAC, Cortex XDR), a zip or tar archive, or a single file comes in; one
 list of **mounts** comes out, each a read-only file system walked, searched and extracted
 the same way, with the original timestamps and stable diagnostic codes for everything that
@@ -38,7 +38,7 @@ for found in ev.find(&["**/config/SYSTEM", "Users/*/NTUSER.DAT", "*.evtx"], &Wal
 
 | Layer | Formats | Notes |
 |---|---|---|
-| Images | EWF (E01/Ex01/L01, segments found by name), raw (`.dd/.raw/.img/.bin`), split raw (`.001`...), VHD fixed and dynamic, VHDX fixed and dynamic, VMDK (descriptor, monolithic sparse and flat, split, streamOptimized) | The format is decided by extension, then by signature when the extension lies. Differencing VHD/VHDX and VMDK snapshot deltas are refused with a code that says to merge them. |
+| Images | EWF (E01/Ex01/L01, segments found by name), raw (`.dd/.raw/.img/.bin`), split raw (`.001`...), VHD fixed and dynamic, VHDX fixed and dynamic, QCOW2 (versions 2 and 3, compressed with deflate or zstd, an overlay with its backing files when they are in the same folder), VMDK (descriptor, monolithic sparse and flat, split, streamOptimized) | The format is decided by extension, then by signature when the extension lies. Differencing VHD/VHDX and VMDK snapshot deltas are refused with a code that says to merge them. |
 | Partitions | MBR with extended partition chains, GPT (primary or backup header, 512 or 4 KB sectors), whole-image volumes, common offsets when the table is gone | Every volume is sniffed by signature: NTFS, BitLocker, ext2/3/4, XFS, btrfs, F2FS, swap, LVM2, LUKS, FAT, exFAT, ReFS, APFS, HFS+. Encrypted and unsupported volumes are listed, never silently dropped. |
 | Containers | LVM2 physical volumes (linear logical volumes read in place), Volume Shadow Copies (every store of an NTFS volume, each mounted as the volume looked at snapshot time) | Striped or thin LVs are reported. The VSS reader comes from [vshadow](https://github.com/jupyterj0nes/vshadow-rs). |
 | File systems | NTFS (`$UpCase` lookups, `$STANDARD_INFORMATION` times, alternate data streams, reparse points described), ext2/3/4, XFS, FAT12/16/32 (the EFI system partition, USB sticks, SD cards: long names, created/modified/accessed times as the entry keeps them, deleted entries with their long name and their content when the clusters are still free), exFAT (SDXC cards, USB sticks and external disks: names of any length, times to 10 ms in UTC when the entry records its offset, contiguous files and FAT chains, bytes past the valid data length read as zeros, deleted entry sets read back when the allocation bitmap says their clusters are free), a plain folder, a zip read in place | Symbolic links are listed with their target and never followed. The `$`-metafiles are ordinary entries. |

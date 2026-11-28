@@ -1,6 +1,6 @@
 [package]
 name = "evidencefs"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "One reader for forensic evidence: disk images (E01, raw, split raw, VHD/VHDX, VMDK), NTFS, ext4 and XFS volumes, LVM, Volume Shadow Copies, triage packages, folders and archives, walked as one tree. Shared by the c00pr DFIR tools."
 authors = ["Tono Diaz (@jupyterj0nes)"]
@@ -19,6 +19,8 @@ rust-fs-core = { version = "0.3", default-features = false }
 lvm2 = "0.0.3"
 vshadow = "0.2"
 flate2 = "1"
+# zstd-compressed clusters of QCOW2 images (already built for zip)
+zstd = { version = "0.14", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate", "bzip2", "zstd", "lzma", "time"] }
 tar = "0.4"
 bzip2 = "0.6"
