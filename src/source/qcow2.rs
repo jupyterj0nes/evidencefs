@@ -189,10 +189,12 @@ fn parse_header(file: &mut File, file_len: u64) -> Result<Header, String> {
         at += len.div_ceil(8) * 8;
     }
     let backing = if backing_offset != 0 && backing_len != 0 {
-        let (a, b) = (backing_offset as usize, (backing_offset + backing_len) as usize);
-        if backing_len > 1023 || b > first.len() {
-            return Err("QCOW2 header: the backing file's name lies outside the first cluster".to_string());
-        }
+        // (the offset is the image's word: one near the top of the range must not wrap)
+        let end = backing_offset.checked_add(backing_len).filter(|&e| e <= first.len() as u64);
+        let (a, b) = match end {
+            Some(e) if backing_len <= 1023 => (backing_offset as usize, e as usize),
+            _ => return Err("QCOW2 header: the backing file's name lies outside the first cluster".to_string()),
+        };
         Some(String::from_utf8_lossy(&first[a..b]).to_string())
     } else {
         None

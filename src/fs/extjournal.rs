@@ -124,7 +124,9 @@ impl Geometry {
             feature_incompat,
             volume_name: String::from_utf8_lossy(&sb[0x78..0x88]).trim_end_matches('\0').to_string(),
         };
-        if g.blocks_per_group == 0 || g.inodes_per_group == 0 || !(128..=4096).contains(&g.inode_size) || g.blocks_count == 0 {
+        // (sizes that do not divide a block would divide by zero or index past it further on)
+        let fits = |size: u64| size.is_power_of_two() && size <= g.block_size;
+        if g.blocks_per_group == 0 || g.inodes_per_group == 0 || !(128..=4096).contains(&g.inode_size) || !fits(g.inode_size as u64) || !fits(g.desc_size as u64) || g.blocks_count == 0 || g.blocks_count <= g.first_data_block as u64 {
             return Err(bad(format!("implausible geometry: {} blocks/group, {} inodes/group, inode size {}, {} blocks", g.blocks_per_group, g.inodes_per_group, g.inode_size, g.blocks_count)));
         }
         Ok(g)
@@ -584,13 +586,19 @@ pub struct BlockCopy {
 
 /// Size of a descriptor tag for the journal's feature set.
 pub fn tag_size(incompat: u32) -> usize {
+    // the kernel's journal_tag_bytes(): the v3 tag is 16 bytes; else 12, two more with
+    // checksums v2, four fewer without 64-bit block numbers
     if incompat & JBD2_INCOMPAT_CSUM_V3 != 0 {
-        16
-    } else if incompat & JBD2_INCOMPAT_64BIT != 0 {
-        12
-    } else {
-        8
+        return 16;
     }
+    let mut size = 12;
+    if incompat & JBD2_INCOMPAT_CSUM_V2 != 0 {
+        size += 2;
+    }
+    if incompat & JBD2_INCOMPAT_64BIT == 0 {
+        size -= 4;
+    }
+    size
 }
 
 /// Tags of a descriptor block: `(fs block, flags)` in order.
@@ -1158,5 +1166,21 @@ mod tests {
         let r = SharedReader::from_bytes(vec![0u8; 1 << 20]);
         assert_eq!(recover(r, None).unwrap_err().code, code::EXT_RECOVER_GEOMETRY);
         assert!(diag::has(code::EXT_RECOVER_GEOMETRY));
+    }
+}
+
+#[cfg(test)]
+mod tag_size_tests {
+    use super::*;
+
+    /// The kernel's journal_tag_bytes(), feature set by feature set.
+    #[test]
+    fn a_tag_is_as_long_as_the_kernel_writes_it() {
+        assert_eq!(tag_size(0), 8);
+        assert_eq!(tag_size(JBD2_INCOMPAT_64BIT), 12);
+        assert_eq!(tag_size(JBD2_INCOMPAT_CSUM_V2), 10);
+        assert_eq!(tag_size(JBD2_INCOMPAT_CSUM_V2 | JBD2_INCOMPAT_64BIT), 14);
+        assert_eq!(tag_size(JBD2_INCOMPAT_CSUM_V3), 16);
+        assert_eq!(tag_size(JBD2_INCOMPAT_CSUM_V3 | JBD2_INCOMPAT_64BIT), 16);
     }
 }

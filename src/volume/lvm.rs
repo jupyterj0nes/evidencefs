@@ -53,10 +53,66 @@ pub struct PhysicalVolume {
     lvs: Vec<LogicalVolume>,
 }
 
+/// What the LVM parser takes on trust, checked: the label's offset to the physical volume
+/// header lies inside the label sector, the first metadata area lies inside the volume, and
+/// the metadata text it points at is of a size LVM writes (kilobytes to a few megabytes),
+/// not whatever the header says.
+fn label_is_sane(pv: &SharedReader) -> std::result::Result<(), String> {
+    const MAX_METADATA: u64 = 64 << 20;
+    let le32 = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as usize;
+    let le64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or([0; 8]));
+    let label = pv.bytes_at(512, 512).ok_or("the label sector cannot be read")?;
+    if &label[..8] != b"LABELONE" {
+        return Err("no LVM label".to_string());
+    }
+    // label header: id[8] sector[8] crc[4] offset[4] type[8]; then the PV header:
+    // uuid[32] size[8], data areas (offset, size)… ended by a zero pair, metadata areas
+    // (offset, size)… ended by a zero pair
+    let pvh = le32(&label, 20);
+    if !(32..=512 - 40 - 16).contains(&pvh) {
+        return Err(format!("the label points {pvh} bytes into its sector for the volume header"));
+    }
+    let mut at = pvh + 40;
+    while at + 16 <= 512 && (le64(&label, at) != 0 || le64(&label, at + 8) != 0) {
+        at += 16;
+    }
+    at += 16;
+    if at + 16 > 512 {
+        return Err("the volume header names no metadata area".to_string());
+    }
+    let (mda_offset, mda_size) = (le64(&label, at), le64(&label, at + 8));
+    if mda_offset == 0 || mda_size == 0 {
+        return Err("the volume header names no metadata area".to_string());
+    }
+    let mda = pv.bytes_at(mda_offset, 512).ok_or("the metadata area lies outside the volume")?;
+    // metadata area header: crc[4] magic[16] version[4] start[8] size[8], then locations
+    // (offset[8] size[8] crc[4] flags[4])… ended by a zero one
+    let mut loc = 40;
+    while loc + 24 <= 512 {
+        let (o, s) = (le64(&mda, loc), le64(&mda, loc + 8));
+        if o == 0 && s == 0 {
+            break;
+        }
+        if s > MAX_METADATA {
+            return Err(format!("the metadata is said to be {s} bytes long"));
+        }
+        loc += 24;
+    }
+    Ok(())
+}
+
 impl PhysicalVolume {
     /// Parses the LVM2 metadata of the volume `pv` (a partition view).
     pub fn open(pv: SharedReader, label: &str) -> Result<Self> {
-        let lvm = lvm2::Lvm2::open(pv.clone()).map_err(|e| Error::recorded(code::LVM_OPEN, format!("{label}: {e:?}")))?;
+        // The LVM parser trusts the label: an offset past its sector makes it panic, and
+        // it reads as much metadata as the header claims. Both are checked first, and a
+        // panic of the parser is an error of this volume, not of the image.
+        label_is_sane(&pv).map_err(|why| Error::recorded(code::LVM_OPEN, format!("{label}: {why}")))?;
+        let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lvm2::Lvm2::open(pv.clone())));
+        let lvm = match opened {
+            Ok(r) => r.map_err(|e| Error::recorded(code::LVM_OPEN, format!("{label}: {e:?}")))?,
+            Err(_) => return Err(Error::recorded(code::LVM_OPEN, format!("{label}: the LVM metadata is damaged (its parser gave up)"))),
+        };
         let lvm = Arc::new(lvm);
         let mut lvs = Vec::new();
         for lv in lvm.lvs() {

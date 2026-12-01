@@ -375,12 +375,14 @@ impl VhdxReader {
         let n_entries = n_blocks + n_blocks / chunk_ratio as usize + 1;
         let mut bat = vec![0u8; (n_entries * 8).min(bat_len as usize)];
         read_at(&mut file, bat_off, &mut bat).map_err(|e| Error::recorded(code::VHDX_BAT_READ, format!("{shown}: {e}")))?;
-        let mut blocks = Vec::with_capacity(n_blocks);
+        // Only the blocks the table on disk describes are kept (the rest read as absent):
+        // the virtual size alone would size this by the header's word, a gigabyte of
+        // entries for a file of a few kilobytes.
+        let mut blocks = Vec::with_capacity(n_blocks.min(bat.len() / 8));
         for i in 0..n_blocks {
             let idx = i + i / chunk_ratio as usize;
             if idx * 8 + 8 > bat.len() {
-                blocks.push(None);
-                continue;
+                break;
             }
             let entry = le64(&bat, idx * 8);
             let state = entry & VHDX_STATE_MASK;
