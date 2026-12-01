@@ -1,6 +1,6 @@
 [package]
 name = "evidencefs"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "One reader for forensic evidence: disk images (E01, raw, split raw, VHD/VHDX, VMDK), NTFS, ext4 and XFS volumes, LVM, Volume Shadow Copies, triage packages, folders and archives, walked as one tree. Shared by the c00pr DFIR tools."
 authors = ["Tono Diaz (@jupyterj0nes)"]
@@ -26,6 +26,8 @@ tar = "0.4"
 bzip2 = "0.6"
 lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz", "encoder"] }
 blockcarve = "0.1.2"
+# The manifest of a Cortex XDR online triage (where each file was on the host).
+serde_json = "1"
 
 [dev-dependencies]
 sha2 = "0.10"

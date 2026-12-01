@@ -167,7 +167,7 @@ fn parse_header(file: &mut File, file_len: u64) -> Result<Header, String> {
     if l1_size > MAX_L1_ENTRIES || l1_size < needed {
         return Err(format!("QCOW2 header: an L1 table of {l1_size} entries for a disk that needs {needed}"));
     }
-    if l1_size > 0 && (l1_offset == 0 || l1_offset % cluster_size != 0 || l1_offset.saturating_add(l1_size * 8) > file_len) {
+    if l1_size > 0 && (l1_offset == 0 || !l1_offset.is_multiple_of(cluster_size) || l1_offset.saturating_add(l1_size * 8) > file_len) {
         return Err("QCOW2 header: the L1 table lies outside the file (a truncated image?)".to_string());
     }
 

@@ -199,6 +199,7 @@ impl Evidence {
         }
         diag::info(code::EVIDENCE_KIND, format!("{}: {}", path.display(), ev.kind.label()));
         if ev.single_file.is_none() {
+            ev.mount_cortex_online(opts);
             ev.mount_nested_archives(opts);
             ev.detect_triage();
             ev.locate_roots(opts.root_search_depth);
@@ -354,11 +355,96 @@ impl Evidence {
         Ok(())
     }
 
+    /// A Cortex XDR online triage gets one more mount, `cortex_host`: the package as the
+    /// tree of the host it was taken from (see [`fs::cortexfs`]), each file of the
+    /// collectors' zips at the path it had, with the time the triage's own listing has for
+    /// it. The zip itself stays mounted as it is (its tables are there), and the host is
+    /// named by the `host_name` column of those tables.
+    fn mount_cortex_online(&mut self, opts: &OpenOptions) {
+        use fs::cortexfs::{self, CortexOnlineFs};
+        if !matches!(self.kind, EvidenceKind::Archive(ArchiveKind::Zip)) || self.mounts.is_empty() {
+            return;
+        }
+        // one folder per collector at the top: its table, or its files in a zip
+        let mut members: Vec<Entry> = Vec::new();
+        if let Ok(top) = self.mounts[0].fs.read_dir("/") {
+            for dir in top.into_iter().filter(|e| e.is_dir()) {
+                members.extend(self.mounts[0].fs.read_dir(&dir.path).unwrap_or_default().into_iter().filter(|e| e.is_file()));
+            }
+        }
+        let names: Vec<String> = members.iter().map(|e| e.path.trim_start_matches('/').to_string()).collect();
+        if !triage::is_cortex_online_layout(&names) {
+            return;
+        }
+        let label = self.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let Ok(temp) = self.temp(opts) else { return };
+        let zip = self.mounts[0].fs.as_ref();
+
+        // the collectors' zips, each copied out once and read in place from there
+        let mut collectors: Vec<(String, PathBuf)> = Vec::new();
+        for (n, e) in members.iter().enumerate() {
+            let Some(collector) = triage::cortex_online_collector(&e.path) else { continue };
+            if e.size > opts.nested_max_bytes {
+                diag::warn(cortexfs::code::CORTEX_COLLECTOR_UNREADABLE, format!("{label}{}: {} bytes, more than the limit for an archive inside another", e.path, e.size));
+                continue;
+            }
+            let copy = temp.join(format!("cortex_{n}_{collector}.zip"));
+            match crate::extract::extract_file(zip, &e.path, None, &copy, true, None) {
+                Ok(_) => collectors.push((collector.to_string(), copy)),
+                Err(err) => {
+                    diag::warn(cortexfs::code::CORTEX_COLLECTOR_UNREADABLE, format!("{label}{}: {err}", e.path));
+                }
+            }
+        }
+        // the triage's own listing of the host: the times of its files
+        let mut mtimes = std::collections::HashMap::new();
+        if let Some(listing) = members.iter().find(|e| e.path.eq_ignore_ascii_case("/bodyfile/bodyfile.csv")) {
+            let copy = temp.join("cortex_bodyfile.csv");
+            if crate::extract::extract_file(zip, &listing.path, None, &copy, true, None).is_ok() {
+                if let Ok(f) = std::fs::File::open(&copy) {
+                    mtimes = cortexfs::listing_times(std::io::BufReader::new(f));
+                    diag::info(cortexfs::code::CORTEX_LISTING_READ, format!("{label}: {} file(s) with a time", mtimes.len()));
+                }
+                let _ = std::fs::remove_file(&copy);
+            }
+        }
+        // the host: the `host_name` column its tables all carry, from the smallest one with a row
+        let mut tables: Vec<&Entry> = members.iter().filter(|e| e.name.to_ascii_lowercase().ends_with(".csv") && e.size > 0 && e.size <= 16 << 20).collect();
+        tables.sort_by_key(|e| e.size);
+        let hostname = tables.into_iter().find_map(|e| {
+            let text = zip.read(&e.path, None, 16 << 20).ok()?;
+            let (mut column, mut host) = (None, None);
+            let _ = cortexfs::csv_records(&text[..], |record| match column {
+                None => {
+                    column = record.iter().position(|c| c == "host_name");
+                    column.is_some()
+                }
+                Some(c) => {
+                    host = record.get(c).map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
+                    false
+                }
+            });
+            host
+        });
+        diag::info(triage::code::TRIAGE_DETECTED, format!("{label}: {}{}", triage::TriageType::CortexXdrOnline.label(), hostname.as_deref().map(|h| format!(", host {h}")).unwrap_or_default()));
+        self.triage = Some(TriageInfo { kind: triage::TriageType::CortexXdrOnline, hostname });
+        // a package of tables only has no files to put back
+        if collectors.is_empty() {
+            return;
+        }
+        if let Ok(host) = CortexOnlineFs::open(&label, collectors, &mtimes) {
+            self.add_mount("cortex_host", Box::new(host), MountSource::Archive { path: self.path.clone(), kind: ArchiveKind::Zip });
+        }
+    }
+
     /// Finds archives inside the mounts (first levels only) and opens them as nested mounts.
     fn mount_nested_archives(&mut self, opts: &OpenOptions) {
         if opts.nested_archives == 0 {
             return;
         }
+        // (the collectors' zips of a Cortex XDR online triage are read as the host's tree,
+        // not once more each as an archive of its own)
+        let cortex_online = self.triage.as_ref().is_some_and(|t| t.kind == triage::TriageType::CortexXdrOnline);
         let mut level = 0;
         let mut from = 0;
         while level < opts.nested_archives && from < self.mounts.len() {
@@ -371,7 +457,7 @@ impl Evidence {
                 }
                 let walk_opts = WalkOptions { max_depth: 3, max_files: 20_000, ..Default::default() };
                 fs::walk(m.fs.as_ref(), "/", &walk_opts, &mut |e| {
-                    if e.is_file() && archive::kind_by_extension(Path::new(&e.name)).is_some() {
+                    if e.is_file() && archive::kind_by_extension(Path::new(&e.name)).is_some() && !(cortex_online && mi == 0 && triage::cortex_online_collector(&e.path).is_some()) {
                         candidates.push((mi, e.clone()));
                     }
                     WalkStep::Continue
@@ -429,7 +515,7 @@ impl Evidence {
     }
 
     fn detect_triage(&mut self) {
-        if !matches!(self.kind, EvidenceKind::Folder | EvidenceKind::Archive(_)) {
+        if self.triage.is_some() || !matches!(self.kind, EvidenceKind::Folder | EvidenceKind::Archive(_)) {
             return;
         }
         let name = self.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -744,5 +830,77 @@ mod tests {
         assert_eq!(EvidenceKind::File.label(), "file");
         let o = OpenOptions::default();
         assert!(o.snapshots && o.lvm && o.nested_archives >= 1 && !o.keep_temp);
+    }
+}
+
+#[cfg(test)]
+mod cortex_online_tests {
+    use super::*;
+    use crate::fs::cortexfs::tests::{collector_zip, ID};
+    use std::io::Write;
+
+    /// The zip of an online triage, as the console gives it: tables and collectors' zips.
+    fn package(dir: &Path, tables: &[(&str, &str)], collectors: &[(&str, PathBuf)]) -> PathBuf {
+        let path = dir.join("triage_web01.zip");
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, text) in tables {
+            w.start_file(*name, opts).unwrap();
+            w.write_all(text.as_bytes()).unwrap();
+        }
+        for (collector, zip_path) in collectors {
+            w.start_file(format!("{collector}/{collector}_{ID}_{ID}.zip"), opts).unwrap();
+            w.write_all(&std::fs::read(zip_path).unwrap()).unwrap();
+        }
+        w.finish().unwrap();
+        path
+    }
+
+    /// An online triage opens as its zip and, beside it, as the tree of the host: files at
+    /// their path with the listing's times, the host named by the tables, and no collector
+    /// mounted once more as an archive of its own.
+    #[test]
+    fn a_cortex_online_triage_opens_as_the_host() {
+        crate::diag::set_quiet(true);
+        let dir = TempDir::new(None, "cortex-ev").unwrap();
+        let inner = dir.path().join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let cron = collector_zip(&inner, "cron_files", &[("/etc/cron.d/backup", "f1", b"* * * * * root /tmp/x\n"), ("/etc/passwd", "f2", b"root:x:0:0::/root:/bin/sh\n")], true);
+        let ssh = collector_zip(&inner, "authorized_keys", &[("/root/.ssh/authorized_keys", "k1", b"ssh-ed25519 AAAA key\n")], true);
+        let tables = [
+            ("bodyfile/bodyfile.csv", "host_name,name,mtime\nweb01,/etc/cron.d/backup,1761460000000\nweb01,\"/root/.ssh/authorized_keys\",1761460001500\n"),
+            ("uname/uname.csv", "host_name,sysname\nweb01,Linux\n"),
+            ("mount/mount.csv", "host_name,device\n"),
+        ];
+        let zip = package(dir.path(), &tables, &[("cron_files", cron), ("authorized_keys", ssh)]);
+        let _ = crate::diag::drain();
+        let ev = Evidence::open(&zip, &OpenOptions::default()).unwrap();
+        assert_eq!(ev.kind, EvidenceKind::Archive(ArchiveKind::Zip));
+        let t = ev.triage.as_ref().unwrap();
+        assert_eq!((t.kind, t.hostname.as_deref()), (triage::TriageType::CortexXdrOnline, Some("web01")));
+        assert_eq!(ev.hostname().as_deref(), Some("web01"));
+        let labels: Vec<&str> = ev.mounts.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(labels, vec!["zip", "cortex_host"], "{}", ev.describe());
+        assert!(crate::diag::has(crate::fs::cortexfs::code::CORTEX_ONLINE_REBUILT));
+        assert!(crate::diag::has(crate::fs::cortexfs::code::CORTEX_LISTING_READ));
+
+        let host = ev.mounts[1].fs.as_ref();
+        assert_eq!(host.read("/etc/cron.d/backup", None, 1 << 20).unwrap(), b"* * * * * root /tmp/x\n");
+        assert_eq!(host.metadata("/etc/cron.d/backup").unwrap().times.modified, Some(crate::time::Timestamp::from_unix(1_761_460_000, 0)));
+        assert_eq!(host.metadata("/root/.ssh/authorized_keys").unwrap().times.modified, Some(crate::time::Timestamp::from_unix(1_761_460_001, 500_000_000)));
+        assert_eq!(host.metadata("/etc/passwd").unwrap().times.modified, None, "not in the listing: no time");
+        assert_eq!(ev.mounts[1].roots.linux, vec!["/"], "the host's root is the root of the tree");
+        // found where a tool looks for it
+        let found = ev.find(&["/etc/cron.d/*", "authorized_keys"], &WalkOptions::default()).unwrap();
+        assert_eq!(found.iter().filter(|f| f.mount == 1).count(), 2, "{found:?}");
+        // the tables are still read from the zip itself
+        assert!(ev.mounts[0].fs.read_to_string("/uname/uname.csv", 1 << 20).unwrap().contains("Linux"));
+
+        // a package of tables only is known for what it is and has no host tree
+        let only = package(&inner, &[("uname/uname.csv", "host_name,sysname\ndb02,Linux\n"), ("mount/m.csv", "a\n"), ("netstat/n.csv", "a\n"), ("env/e.csv", "a\n"), ("lsof/l.csv", "a\n")], &[]);
+        let ev = Evidence::open(&only, &OpenOptions::default()).unwrap();
+        assert_eq!(ev.triage.as_ref().map(|t| (t.kind, t.hostname.clone())), Some((triage::TriageType::CortexXdrOnline, Some("db02".to_string()))));
+        assert_eq!(ev.mounts.len(), 1);
+        let _ = crate::diag::drain();
     }
 }

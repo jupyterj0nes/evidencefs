@@ -2,6 +2,7 @@
 //! a zip archive. Paths are always `/`-separated with a leading `/`, whatever the source
 //! used, so a tool asks for `/Windows/System32/config/SYSTEM` the same way everywhere.
 
+pub mod cortexfs;
 pub mod exfat;
 pub mod ext;
 pub mod fat;

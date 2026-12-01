@@ -26,6 +26,10 @@ pub enum TriageType {
     Kape,
     Velociraptor,
     CortexXdr,
+    /// The zip the Cortex XDR console offers after an online triage: one folder per
+    /// collector, raw files under made-up names with a manifest of where each was. It is
+    /// read as the tree of the host ([`crate::fs::cortexfs`]).
+    CortexXdrOnline,
     CyLr,
     Uac,
     Generic,
@@ -38,6 +42,7 @@ impl TriageType {
             Self::Kape => "KAPE",
             Self::Velociraptor => "Velociraptor",
             Self::CortexXdr => "Cortex XDR",
+            Self::CortexXdrOnline => "Cortex XDR online triage",
             Self::CyLr => "CyLR",
             Self::Uac => "UAC",
             Self::Generic => "generic triage",
@@ -79,6 +84,40 @@ fn norm(n: &str) -> String {
     n.replace('\\', "/").trim_start_matches("./").trim_start_matches('/').to_string()
 }
 
+/// Tables the Cortex XDR online triage writes as `<name>/<file>.csv`. They are what tells
+/// one of its packages from any other zip of folders when it brought no raw files along.
+const CORTEX_ONLINE_TABLES: &[&str] = &[
+    "process_listing", "netstat", "bodyfile", "lsof", "uname", "mount", "env", "systemctl", "systemd", "history", "auditd", "sudo_log", "syslog", "lastb", "known_hosts", "authorized_keys", "modinfo", "ufw", "etc", "config",
+];
+
+/// `<collector>/<collector>_<32 hex>_<32 hex>.zip`: the raw files one collector of the
+/// Cortex XDR online triage brought, with their manifest. `Some(collector)` when it is.
+pub fn cortex_online_collector(entry: &str) -> Option<&str> {
+    let entry = entry.trim_start_matches("./").trim_start_matches(['/', '\\']);
+    let mut parts = entry.split(['/', '\\']);
+    let (Some(dir), Some(file), None) = (parts.next(), parts.next(), parts.next()) else { return None };
+    let rest = file.strip_suffix(".zip").and_then(|f| f.strip_prefix(dir))?;
+    let ids: Vec<&str> = rest.split('_').collect();
+    // "", <investigation id>, <collection id>
+    (ids.len() == 3 && ids[0].is_empty() && ids[1..].iter().all(|i| i.len() == 32 && i.bytes().all(|b| b.is_ascii_hexdigit()))).then_some(dir)
+}
+
+/// The package Cortex XDR offers for download after an online triage: one folder per
+/// collector at the top, holding either a table (`.csv`) or the collector's raw files in a
+/// zip named after it. Two collectors' zips, one with two tables, or five tables tell it.
+pub fn is_cortex_online_layout(entries: &[String]) -> bool {
+    let collectors = entries.iter().filter(|n| cortex_online_collector(n).is_some()).count();
+    let tables = entries
+        .iter()
+        .filter(|n| {
+            let n = norm(n);
+            let mut parts = n.split('/');
+            matches!((parts.next(), parts.next(), parts.next()), (Some(dir), Some(file), None) if file.ends_with(".csv") && CORTEX_ONLINE_TABLES.contains(&dir))
+        })
+        .count();
+    collectors >= 2 || (collectors >= 1 && tables >= 2) || tables >= 5
+}
+
 /// Detects the collector from the package's path and its member names (top levels are
 /// enough).
 pub fn detect(archive_path: &str, entries: &[String]) -> Option<TriageType> {
@@ -97,6 +136,9 @@ pub fn detect(archive_path: &str, entries: &[String]) -> Option<TriageType> {
     // 2. Cortex XDR.
     if lower.iter().any(|n| n == "output/manifest.json") && lower.iter().any(|n| n == "output/cortex-xdr-payload.log") {
         return Some(TriageType::CortexXdr);
+    }
+    if is_cortex_online_layout(&normed) {
+        return Some(TriageType::CortexXdrOnline);
     }
     // 3. Velociraptor.
     let has_client_info = normed.iter().any(|n| n == "client_info.json" || n.ends_with("/client_info.json"));
@@ -174,6 +216,8 @@ pub fn hostname_from_name(archive_path: &str, kind: TriageType) -> Option<String
             }
             None
         }
+        // (the package's own tables name the host: see `Evidence::open`)
+        TriageType::CortexXdrOnline => None,
         TriageType::Kape | TriageType::CyLr | TriageType::Generic => {
             // <hostname>_<YYYYMMDD>_<HHMMSS>, <hostname>-triage, <hostname>-logs
             if let Some((head, tail)) = stem.split_once('_') {
@@ -424,5 +468,44 @@ mod tests {
         assert!(shallow.is_empty());
         crate::diag::drain();
         std::fs::remove_dir_all(&d).ok();
+    }
+}
+
+#[cfg(test)]
+mod cortex_online_tests {
+    use super::*;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn a_collector_zip_by_its_name() {
+        assert_eq!(cortex_online_collector(&format!("auth_logs/auth_logs_{ID}_{ID}.zip")), Some("auth_logs"));
+        assert_eq!(cortex_online_collector(&format!("auth_logs\\auth_logs_{ID}_{ID}.zip")), Some("auth_logs"));
+        assert_eq!(cortex_online_collector(&format!("/cron_files/cron_files_{ID}_{ID}.zip")), Some("cron_files"));
+        // another collector's name, short ids, deeper, not a zip
+        assert_eq!(cortex_online_collector(&format!("auth_logs/cron_files_{ID}_{ID}.zip")), None);
+        assert_eq!(cortex_online_collector("auth_logs/auth_logs_0123_4567.zip"), None);
+        assert_eq!(cortex_online_collector(&format!("a/auth_logs/auth_logs_{ID}_{ID}.zip")), None);
+        assert_eq!(cortex_online_collector(&format!("auth_logs/auth_logs_{ID}_{ID}.csv")), None);
+    }
+
+    #[test]
+    fn the_layout_needs_more_than_a_folder_of_csv() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let tables = s(&["process_listing/a.csv", "netstat/b.csv", "bodyfile/bodyfile.csv", "uname/u.csv", "mount/m.csv"]);
+        assert!(is_cortex_online_layout(&tables));
+        assert_eq!(detect("triage.zip", &tables), Some(TriageType::CortexXdrOnline));
+        // folders of csv that are not its tables, or too few of them
+        assert!(!is_cortex_online_layout(&s(&["reports/a.csv", "exports/b.csv", "data/c.csv", "x/d.csv", "y/e.csv"])));
+        assert!(!is_cortex_online_layout(&s(&["netstat/b.csv"])));
+        // one collector's zip and two tables, or two collectors' zips
+        let one = format!("cron_files/cron_files_{ID}_{ID}.zip");
+        assert!(!is_cortex_online_layout(std::slice::from_ref(&one)));
+        assert!(is_cortex_online_layout(&[one.clone(), "uname/u.csv".to_string(), "mount/m.csv".to_string()]));
+        assert!(is_cortex_online_layout(&[one, format!("auth_logs/auth_logs_{ID}_{ID}.zip")]));
+        // the offline collector's package is still its own kind
+        assert_eq!(detect("offline_collector_output_WEB_2026-04-06_12-00-00.zip", &s(&["output/manifest.json", "output/cortex-xdr-payload.log"])), Some(TriageType::CortexXdr));
+        assert_eq!(hostname_from_name("triage.zip", TriageType::CortexXdrOnline), None);
+        assert_eq!(TriageType::CortexXdrOnline.label(), "Cortex XDR online triage");
     }
 }
