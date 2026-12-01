@@ -1,5 +1,7 @@
 # evidencefs
 
+[![crates.io](https://img.shields.io/crates/v/evidencefs.svg)](https://crates.io/crates/evidencefs) [![docs.rs](https://img.shields.io/docsrs/evidencefs)](https://docs.rs/evidencefs)
+
 One reader for forensic evidence, in pure Rust. A disk image (E01, raw, split raw,
 VHD/VHDX, VMDK, QCOW2), a mounted volume, a Volume Shadow Copy, a triage package (KAPE,
 Velociraptor, CyLR, UAC, Cortex XDR), a zip or tar archive, or a single file comes in; one
