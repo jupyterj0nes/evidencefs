@@ -19,11 +19,12 @@ pub mod code {
         ZIP_OPEN = 575, "the zip archive could not be opened or its central directory is damaged; the file is truncated (an interrupted download or copy) or not a zip";
         ZIP_ENTRY_UNSAFE = 576, "a member name climbs out of the archive ('..', an absolute path or a drive letter); it was listed under a sanitised name";
         ZIP_ENTRY_READ = 577, "a member could not be decompressed; the archive is damaged there, or the method is one this reader does not support";
-        ZIP_ENCRYPTED = 578, "a member is encrypted; it is listed but cannot be read without the password";
+        ZIP_ENCRYPTED = 578, "a member is encrypted and none of the passwords evidence usually travels with opens it; it is listed but cannot be read";
         ZIP_INDEXED = 579, "the zip was indexed: members, directories implied by member names, total compressed and uncompressed sizes";
         ZIP_NAME_UNDECODABLE = 580, "a member name is not valid UTF-8 nor CP437; it is shown with replacement characters";
         ZIP_METHOD_UNSUPPORTED = 581, "a member uses a compression method this reader does not decode (not stored, deflate, bzip2, zstd or lzma); it is listed but not readable";
         ZIP_DUPLICATE_NAME = 582, "two members have the same name; the later one is listed, the earlier is unreachable through this API";
+        ZIP_UNLOCKED = 583, "the zip is encrypted and one of the passwords evidence usually travels with opened it (infected, malware, the ones collectors and training sites use); its members are read with it";
     }
 }
 
@@ -37,10 +38,16 @@ struct Member {
     encrypted: bool,
 }
 
+/// The passwords evidence usually travels with: what an analyst types before asking for
+/// the real one. Tried, in this order, on a zip whose members are encrypted.
+pub const KNOWN_PASSWORDS: &[&str] = &["infected", "malware", "password", "cyberdefenders.org", "velox", "Velociraptor"];
+
 /// A zip archive as a file system.
 pub struct ZipFs {
     path: PathBuf,
     archive: Mutex<ZipArchive<BufReader<File>>>,
+    /// The password that opens the encrypted members, when one of [`KNOWN_PASSWORDS`] does.
+    password: Option<&'static str>,
     /// Normalized path -> member.
     members: BTreeMap<String, Member>,
     /// Normalized directory path -> child names (sorted), including implied directories.
@@ -114,7 +121,26 @@ impl ZipFs {
             children.sort();
         }
         diag::info(code::ZIP_INDEXED, format!("{shown}: {} members, {} directories, {} bytes ({} compressed)", members.len(), dirs.len(), total, comp));
-        Ok(ZipFs { path: path.to_path_buf(), archive: Mutex::new(archive), members, dirs })
+        // Encrypted: the smallest encrypted member is read whole with each known password
+        // (the old zip encryption checks one byte of it, so only a whole member with a
+        // right checksum says the password is the one).
+        let probe = members.values().filter(|m| m.encrypted && !m.is_dir).min_by_key(|m| m.size).map(|m| m.index);
+        let password = probe.and_then(|index| {
+            KNOWN_PASSWORDS.iter().copied().find(|pw| match archive.by_index_decrypt(index, pw.as_bytes()) {
+                Ok(mut file) => std::io::copy(&mut file, &mut std::io::sink()).is_ok(),
+                Err(_) => false,
+            })
+        });
+        if let Some(pw) = password {
+            diag::info(code::ZIP_UNLOCKED, format!("{shown}: with '{pw}'"));
+        }
+        Ok(ZipFs { path: path.to_path_buf(), archive: Mutex::new(archive), members, dirs, password })
+    }
+
+    /// The password the encrypted members are read with, when one of [`KNOWN_PASSWORDS`]
+    /// opens them (`None` for a zip that is not encrypted, or whose password is not known).
+    pub fn password(&self) -> Option<&'static str> {
+        self.password
     }
 
     /// The archive file.
@@ -215,11 +241,15 @@ impl FileSystem for ZipFs {
         let Some(m) = m.filter(|m| !m.is_dir) else {
             return Err(Error::new(fscode::FS_NOT_A_FILE, path.to_string()));
         };
-        if m.encrypted {
+        if m.encrypted && self.password.is_none() {
             return Err(Error::recorded(code::ZIP_ENCRYPTED, norm));
         }
         let mut archive = self.archive.lock().map_err(|_| Error::new(crate::source::code::READER_LOCK_POISONED, norm.clone()))?;
-        let mut file = archive.by_index(m.index).map_err(|e| {
+        let opened = match self.password.filter(|_| m.encrypted) {
+            Some(pw) => archive.by_index_decrypt(m.index, pw.as_bytes()),
+            None => archive.by_index(m.index),
+        };
+        let mut file = opened.map_err(|e| {
             let text = e.to_string();
             if text.contains("Unsupported") || text.contains("unsupported") {
                 Error::recorded(code::ZIP_METHOD_UNSUPPORTED, format!("{norm}: {text}"))
@@ -275,6 +305,51 @@ pub(crate) mod tests {
         }
         w.finish().unwrap();
         p
+    }
+
+    /// A zip whose members are encrypted with `password` (AES; the writer no longer makes
+    /// the old zip encryption, which the reader takes the same way).
+    fn locked_zip(name: &str, password: &str, strong: bool) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("evidencefs-zip-{}-{}.zip", name, std::process::id()));
+        let mut w = zip::ZipWriter::new(File::create(&p).unwrap());
+        let plain = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let opts = plain.with_aes_encryption(if strong { zip::AesMode::Aes256 } else { zip::AesMode::Aes128 }, password);
+        for (n, data) in [("C/Windows/System32/config/SYSTEM", &b"regf and the rest of a hive"[..]), ("C/small.txt", &b"x"[..])] {
+            w.start_file(n, opts).unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap();
+        p
+    }
+
+    /// Evidence travels in zips locked with a handful of passwords everybody knows: they
+    /// are tried, and the members read. A password nobody knows leaves them listed and
+    /// unreadable, with the code that says why.
+    #[test]
+    fn a_zip_locked_with_a_known_password_is_read() {
+        crate::diag::set_quiet(true);
+        for (name, password, strong) in [("locked-128", "infected", false), ("locked-256", "infected", true), ("locked-velo", "Velociraptor", true)] {
+            let p = locked_zip(name, password, strong);
+            let _ = crate::diag::drain();
+            let fs = ZipFs::open(&p).unwrap();
+            assert_eq!(fs.password(), Some(password), "{name}");
+            assert!(crate::diag::has(code::ZIP_UNLOCKED), "{name}");
+            assert_eq!(fs.read("/C/Windows/System32/config/SYSTEM", None, 1 << 20).unwrap(), b"regf and the rest of a hive", "{name}");
+            assert_eq!(fs.read("/C/small.txt", None, 1 << 20).unwrap(), b"x", "{name}");
+            let _ = std::fs::remove_file(&p);
+        }
+        let p = locked_zip("locked-unknown", "nobody-knows-this-one", true);
+        let _ = crate::diag::drain();
+        let fs = ZipFs::open(&p).unwrap();
+        assert_eq!(fs.password(), None);
+        assert_eq!(fs.member_count(), 2, "its members are still listed");
+        assert_eq!(fs.read("/C/small.txt", None, 1 << 20).unwrap_err().code, code::ZIP_ENCRYPTED);
+        // a zip that is not encrypted asks for nothing
+        let plain = sample_zip("locked-plain", &[("a.txt", b"a")]);
+        assert_eq!(ZipFs::open(&plain).unwrap().password(), None);
+        let _ = crate::diag::drain();
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&plain);
     }
 
     #[test]

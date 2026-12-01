@@ -21,7 +21,7 @@ vshadow = "0.2"
 flate2 = "1"
 # zstd-compressed clusters of QCOW2 images (already built for zip)
 zstd = { version = "0.14", default-features = false }
-zip = { version = "9", default-features = false, features = ["deflate", "bzip2", "zstd", "lzma", "time"] }
+zip = { version = "9", default-features = false, features = ["deflate", "bzip2", "zstd", "lzma", "time", "aes-crypto"] }
 tar = "0.4"
 bzip2 = "0.6"
 lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz", "encoder"] }
