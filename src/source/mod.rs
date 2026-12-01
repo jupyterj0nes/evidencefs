@@ -21,12 +21,12 @@ use crate::error::{Error, Result};
 pub mod code {
     crate::codes! {
         IMAGE_NOT_FOUND = 1, "the image path does not exist or cannot be read; check the path and that the first segment (E01, .001, the VMDK descriptor) is the one given";
-        IMAGE_UNKNOWN_FORMAT = 2, "the file is not a disk image this crate knows (EWF, raw, split raw, VHD, VHDX, VMDK, QCOW2) by extension or by signature; if it is a raw dump with another extension, rename it to .raw or .dd";
+        IMAGE_UNKNOWN_FORMAT = 2, "the file is not a disk image this crate knows (EWF, raw, split raw, VHD, VHDX, VMDK, QCOW2) by extension, by signature or, for a raw copy, by what a disk or a volume starts with; if it is a raw dump of something else, rename it to .raw or .dd";
         IMAGE_SECONDARY_SEGMENT = 3, "the file is a later segment of an image set (E02, .002, -s002.vmdk, -flat.vmdk); it was skipped because the first segment carries the whole set";
         IMAGE_OPEN = 4, "the image exists but could not be opened; another process may hold it, or the permissions deny reading";
         IMAGE_READ = 5, "a read inside the image failed; the file is truncated or the medium is failing, the bytes past that point are unreadable";
         IMAGE_EMPTY = 6, "the image has zero bytes; nothing to read";
-        IMAGE_BY_SIGNATURE = 7, "the extension did not say what the image is, the first bytes did; the format was taken from the signature";
+        IMAGE_BY_SIGNATURE = 7, "the extension did not say what the image is (or said another thing), the content did: a container by its signature, a raw copy by the partition table, boot sector, superblock or LVM label it starts with";
         IMAGE_DEVICE_UNSUPPORTED = 8, "a raw device path (\\\\.\\PhysicalDrive0, /dev/sdb) was given; live devices are not read by this crate yet, acquire an image first";
         IMAGE_SIZE_UNKNOWN = 9, "the reader could not tell the size of the image; seeking to the end failed, the file is a pipe or a device";
         READER_LOCK_POISONED = 10, "a thread panicked while holding the shared reader; the image is still readable, the operation that panicked is lost";
@@ -352,6 +352,60 @@ pub fn sniff_image(path: &Path) -> Option<ImageKind> {
     None
 }
 
+/// Smallest file the content check takes for a raw image: no disk or volume is smaller.
+pub const RAW_SNIFF_MIN_SIZE: u64 = 64 * 1024;
+
+/// Whether `head` (the first 4 KiB of a file, at least) is what a raw copy of a disk or of
+/// a volume starts with: a GPT header behind a protective MBR, an MBR with a valid
+/// partition entry and sane boot flags, an NTFS boot sector, an ext2/3/4 superblock with
+/// counts and a block size that can be, an XFS superblock, or an LVM label.
+///
+/// A cloud snapshot comes with no extension (`snap-<host>_os_disk-<date>`); this is what
+/// tells it from any other file. The checks are more than a magic: two bytes of an ext
+/// superblock alone are in one file of every 65536.
+pub fn looks_like_raw(head: &[u8]) -> bool {
+    if head.len() < 4096 {
+        return false;
+    }
+    let le32 = |o: usize| u32::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3]]);
+    let boot_signature = head[510] == 0x55 && head[511] == 0xAA;
+    if boot_signature && &head[512..520] == b"EFI PART" {
+        return true;
+    }
+    if boot_signature {
+        let valid_entry = (0..4).any(|i| {
+            let e = &head[446 + 16 * i..446 + 16 * (i + 1)];
+            (e[0] == 0x00 || e[0] == 0x80) && e[4] != 0 && u32::from_le_bytes([e[8], e[9], e[10], e[11]]) != 0 && u32::from_le_bytes([e[12], e[13], e[14], e[15]]) != 0
+        });
+        // every entry of a real table has a boot flag of 0x00 or 0x80
+        let sane = (0..4).all(|i| matches!(head[446 + 16 * i], 0x00 | 0x80));
+        if valid_entry && sane {
+            return true;
+        }
+    }
+    if &head[3..11] == b"NTFS    " {
+        return true;
+    }
+    if head[1080] == 0x53 && head[1081] == 0xEF && le32(1024) != 0 && le32(1028) != 0 && le32(1024 + 24) <= 6 && le32(1024 + 32) != 0 && le32(1024 + 40) != 0 {
+        return true;
+    }
+    head.starts_with(b"XFSB") || &head[512..520] == b"LABELONE"
+}
+
+/// [`looks_like_raw`] on a file. Files under [`RAW_SNIFF_MIN_SIZE`] and files that cannot
+/// be read are not raw images.
+pub fn sniff_raw(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if !meta.is_file() || meta.len() < RAW_SNIFF_MIN_SIZE {
+        return false;
+    }
+    let mut head = vec![0u8; 4096];
+    match File::open(path) {
+        Ok(mut f) => f.read_exact(&mut head).is_ok() && looks_like_raw(&head),
+        Err(_) => false,
+    }
+}
+
 /// The format by extension alone.
 pub fn kind_by_extension(path: &Path) -> Option<ImageKind> {
     let filename = lower_name(path)?;
@@ -407,6 +461,12 @@ pub fn open_image(path: &Path) -> Result<Image> {
                     diag::info(code::IMAGE_BY_SIGNATURE, format!("{}: extension says raw, bytes say {}", path.display(), s.label()));
                     s
                 }
+                // A plain raw disk under a container's name (a `.vhd` or `.vmdk` that
+                // is a byte-for-byte copy): nothing of the container is in it, a disk is.
+                None if matches!(k, ImageKind::Vhd | ImageKind::Vhdx | ImageKind::Vmdk | ImageKind::Qcow2) && sniff_raw(path) => {
+                    diag::info(code::IMAGE_BY_SIGNATURE, format!("{}: extension says {}, the content is a raw disk or volume", path.display(), k.label()));
+                    ImageKind::Raw
+                }
                 _ => k,
             }
         }
@@ -414,6 +474,11 @@ pub fn open_image(path: &Path) -> Result<Image> {
             Some(s) => {
                 diag::info(code::IMAGE_BY_SIGNATURE, format!("{}: {}", path.display(), s.label()));
                 s
+            }
+            // No name of an image and no container: a raw copy by what it starts with.
+            None if sniff_raw(path) => {
+                diag::info(code::IMAGE_BY_SIGNATURE, format!("{}: a raw disk or volume, by its content", path.display()));
+                ImageKind::Raw
             }
             None => return Err(Error::recorded(code::IMAGE_UNKNOWN_FORMAT, path.display().to_string())),
         },
@@ -477,6 +542,82 @@ mod tests {
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    fn head_with(at: usize, bytes: &[u8]) -> Vec<u8> {
+        let mut h = vec![0u8; 4096];
+        h[at..at + bytes.len()].copy_from_slice(bytes);
+        h
+    }
+
+    /// A raw copy is known by what a disk or a volume starts with, and by more than a
+    /// magic: what merely holds two bytes of one is not a volume.
+    #[test]
+    fn a_raw_disk_or_volume_by_what_it_starts_with() {
+        // GRUB's MBR, as on a cloud Linux disk, with one partition at sector 2048
+        let mut mbr = head_with(0, &[0xEB, 0x63, 0x90, 0x00]);
+        mbr[446] = 0x80;
+        mbr[450] = 0x83;
+        mbr[454..458].copy_from_slice(&2048u32.to_le_bytes());
+        mbr[458..462].copy_from_slice(&1_000_000u32.to_le_bytes());
+        mbr[510] = 0x55;
+        mbr[511] = 0xAA;
+        assert!(looks_like_raw(&mbr));
+        // the same with a boot flag no table has: code that ends in 55 AA, not a disk
+        let mut not_a_table = mbr.clone();
+        not_a_table[446 + 16] = 0x41;
+        assert!(!looks_like_raw(&not_a_table));
+        let mut gpt = head_with(512, b"EFI PART");
+        gpt[510] = 0x55;
+        gpt[511] = 0xAA;
+        assert!(looks_like_raw(&gpt));
+        assert!(looks_like_raw(&head_with(3, b"NTFS    ")));
+        assert!(looks_like_raw(&head_with(0, b"XFSB")));
+        assert!(looks_like_raw(&head_with(512, b"LABELONE")));
+        // an ext superblock: the magic with counts and a block size that can be
+        let mut ext = head_with(1080, &[0x53, 0xEF]);
+        ext[1024..1028].copy_from_slice(&65536u32.to_le_bytes());
+        ext[1028..1032].copy_from_slice(&262144u32.to_le_bytes());
+        ext[1048..1052].copy_from_slice(&2u32.to_le_bytes());
+        ext[1056..1060].copy_from_slice(&32768u32.to_le_bytes());
+        ext[1064..1068].copy_from_slice(&8192u32.to_le_bytes());
+        assert!(looks_like_raw(&ext));
+        assert!(!looks_like_raw(&head_with(1080, &[0x53, 0xEF])), "the two bytes of the magic alone");
+        // what is not a disk
+        assert!(!looks_like_raw(&head_with(0, b"regf")));
+        assert!(!looks_like_raw(&head_with(0, b"PK\x03\x04")));
+        assert!(!looks_like_raw(&[0u8; 4096]));
+        assert!(!looks_like_raw(&gpt[..2048]), "too short to tell");
+    }
+
+    /// A cloud snapshot has no extension; a byte-for-byte copy may carry a container's.
+    /// Both open as raw, with a note that the content said so.
+    #[test]
+    fn a_raw_image_opens_whatever_it_is_called() {
+        let dir = crate::archive::TempDir::new(None, "rawsniff").unwrap();
+        let mut disk = vec![0u8; 128 * 1024];
+        disk[3..11].copy_from_slice(b"NTFS    ");
+        for name in ["snap-web01_os_disk-20261101", "copy.vhd", "copy.vmdk"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &disk).unwrap();
+            assert!(sniff_raw(&path), "{name}");
+            let _ = crate::diag::drain();
+            let image = open_image(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(image.kind, ImageKind::Raw, "{name}");
+            assert_eq!(image.size, disk.len() as u64);
+            assert!(crate::diag::has(code::IMAGE_BY_SIGNATURE), "{name}");
+        }
+        // too small to be a disk, or not one: not taken for an image
+        let small = dir.path().join("small");
+        std::fs::write(&small, &disk[..4096]).unwrap();
+        assert!(!sniff_raw(&small));
+        let hive = dir.path().join("SOFTWARE");
+        let mut regf = vec![0u8; 128 * 1024];
+        regf[..4].copy_from_slice(b"regf");
+        std::fs::write(&hive, &regf).unwrap();
+        assert!(!sniff_raw(&hive));
+        assert!(open_image(&hive).is_err());
+        let _ = crate::diag::drain();
     }
 
     #[test]

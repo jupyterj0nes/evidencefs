@@ -5,12 +5,12 @@ Every code evidencefs can record, with what it means and what to do about it. Th
 | Code | Meaning |
 |---|---|
 | `EF001_IMAGE_NOT_FOUND` | the image path does not exist or cannot be read; check the path and that the first segment (E01, .001, the VMDK descriptor) is the one given |
-| `EF002_IMAGE_UNKNOWN_FORMAT` | the file is not a disk image this crate knows (EWF, raw, split raw, VHD, VHDX, VMDK, QCOW2) by extension or by signature; if it is a raw dump with another extension, rename it to .raw or .dd |
+| `EF002_IMAGE_UNKNOWN_FORMAT` | the file is not a disk image this crate knows (EWF, raw, split raw, VHD, VHDX, VMDK, QCOW2) by extension, by signature or, for a raw copy, by what a disk or a volume starts with; if it is a raw dump of something else, rename it to .raw or .dd |
 | `EF003_IMAGE_SECONDARY_SEGMENT` | the file is a later segment of an image set (E02, .002, -s002.vmdk, -flat.vmdk); it was skipped because the first segment carries the whole set |
 | `EF004_IMAGE_OPEN` | the image exists but could not be opened; another process may hold it, or the permissions deny reading |
 | `EF005_IMAGE_READ` | a read inside the image failed; the file is truncated or the medium is failing, the bytes past that point are unreadable |
 | `EF006_IMAGE_EMPTY` | the image has zero bytes; nothing to read |
-| `EF007_IMAGE_BY_SIGNATURE` | the extension did not say what the image is, the first bytes did; the format was taken from the signature |
+| `EF007_IMAGE_BY_SIGNATURE` | the extension did not say what the image is (or said another thing), the content did: a container by its signature, a raw copy by the partition table, boot sector, superblock or LVM label it starts with |
 | `EF008_IMAGE_DEVICE_UNSUPPORTED` | a raw device path (\\.\PhysicalDrive0, /dev/sdb) was given; live devices are not read by this crate yet, acquire an image first |
 | `EF009_IMAGE_SIZE_UNKNOWN` | the reader could not tell the size of the image; seeking to the end failed, the file is a pipe or a device |
 | `EF010_READER_LOCK_POISONED` | a thread panicked while holding the shared reader; the image is still readable, the operation that panicked is lost |

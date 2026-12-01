@@ -182,7 +182,7 @@ impl Evidence {
             ev.kind = EvidenceKind::Folder;
             let fs = fs::folder::FolderFs::open(path)?;
             ev.add_mount("folder", Box::new(fs), MountSource::Folder(path.to_path_buf()));
-        } else if source::is_image_file(path) && !source::is_secondary_image_segment(path) || (archive::kind_by_extension(path).is_none() && source::sniff_image(path).is_some()) {
+        } else if source::is_image_file(path) && !source::is_secondary_image_segment(path) || (archive::kind_by_extension(path).is_none() && (source::sniff_image(path).is_some() || source::sniff_raw(path))) {
             ev.open_image(opts)?;
         } else if source::is_secondary_image_segment(path) && source::sniff_image(path).is_none() && archive::kind_by_extension(path).is_none() {
             return Err(Error::recorded(source::code::IMAGE_SECONDARY_SEGMENT, path.display().to_string()));
