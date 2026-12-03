@@ -42,7 +42,7 @@ pub use diag::{Code, Diagnostic, Severity};
 pub use error::{Error, Result};
 pub use evidence::{Evidence, EvidenceKind, Found, Mount, MountSource, OpenOptions};
 pub use extract::{extract_file, extract_tree, ExtractOptions, ExtractStats};
-pub use fs::{Entry, EntryKind, FileSystem, FsKind, Glob, Stream, WalkOptions, WalkStats, WalkStep, DELETED_DIR};
+pub use fs::{Change, ChangeStats, Entry, EntryKind, FileSystem, FsKind, Glob, Stream, WalkOptions, WalkStats, WalkStep, DELETED_DIR};
 pub use source::{Image, ImageKind, SharedReader};
 pub use time::{Timestamp, Timestamps};
 pub use triage::{TriageInfo, TriageType};

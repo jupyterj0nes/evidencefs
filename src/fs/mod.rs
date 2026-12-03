@@ -41,6 +41,7 @@ pub mod code {
         FS_DELETED_NOT_FOUND = 616, "no deleted entry has that record or inode number under $DELETED; list $DELETED to see the ones there are";
         FS_DELETED_UNRECOVERABLE = 617, "the deleted entry's metadata is listed but its content cannot be read back: a directory, clusters reused or unknown, compressed data, or a bare $MFT without the volume";
         FS_DELETED_LISTED = 618, "the deleted entries of a file system were listed: how many, how many recoverable";
+        FS_CHANGES_UNSUPPORTED = 619, "this file system keeps no journal of changes that the reader can list (folders, zips, FAT, XFS); an NTFS volume does while its change journal is on, open the image instead of a copied tree";
     }
 }
 
@@ -169,6 +170,92 @@ impl Entry {
             self.path.matches('/').count()
         }
     }
+}
+
+/// What a change journal says happened to a file: the bits of an NTFS `USN_REASON`
+/// (`FILE_CREATE`, `FILE_DELETE`, `RENAME_OLD_NAME`, `CLOSE`...).
+pub use blockcarve::usn::reason as change_reason;
+
+/// One change a file system wrote down in its own journal (NTFS: a record of
+/// `$Extend/$UsnJrnl:$J`): a file was created, written, renamed or deleted, and when. The
+/// journal outlives the file, so this is where the time of a deletion is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    /// When the change was made.
+    pub time: Option<crate::time::Timestamp>,
+    /// `/`-separated path of the name: the directory as the volume names it now and the
+    /// name the record carries; under `/$OrphanFiles` when the directory's record has been
+    /// used again since.
+    pub path: String,
+    /// The name alone.
+    pub name: String,
+    /// The directory was found and its sequence number is the one the record names.
+    pub path_complete: bool,
+    /// `$MFT` record number of the file.
+    pub id: u64,
+    /// Sequence number of that record when the change was made: another one now means
+    /// the record has been used for another file since.
+    pub sequence: u16,
+    /// Record number of the directory.
+    pub parent: u64,
+    pub is_dir: bool,
+    /// What changed ([`change_reason`] bits).
+    pub reason: u32,
+    /// Where the record is in the journal (its USN).
+    pub offset: u64,
+}
+
+impl Change {
+    /// The reasons by name, joined with `|` (`FILE_DELETE|CLOSE`).
+    pub fn reasons(&self) -> String {
+        blockcarve::usn::reason_names(self.reason)
+    }
+
+    /// The file came to be.
+    pub fn created(&self) -> bool {
+        self.reason & change_reason::FILE_CREATE != 0
+    }
+
+    /// The file was deleted.
+    pub fn deleted(&self) -> bool {
+        self.reason & change_reason::FILE_DELETE != 0
+    }
+
+    /// The name is the one a file had before a rename or a move.
+    pub fn renamed_from(&self) -> bool {
+        self.reason & change_reason::RENAME_OLD_NAME != 0
+    }
+
+    /// The name is the one a file got from a rename or a move.
+    pub fn renamed_to(&self) -> bool {
+        self.reason & change_reason::RENAME_NEW_NAME != 0
+    }
+
+    /// The content was written.
+    pub fn written(&self) -> bool {
+        self.reason & (change_reason::DATA_OVERWRITE | change_reason::DATA_EXTEND | change_reason::DATA_TRUNCATION) != 0
+    }
+}
+
+/// What reading a change journal came to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChangeStats {
+    /// Records handed over.
+    pub records: u64,
+    /// Bytes of the journal read (the part that is on the disk).
+    pub bytes: u64,
+    /// Bytes of the journal that are not on the disk any more (the journal is a window
+    /// that moves forward: what it has left behind is released).
+    pub released: u64,
+    /// Records whose own number is not their place in the journal; they were left out.
+    pub misplaced: u64,
+    /// Records whose directory could not be named.
+    pub orphans: u64,
+    /// The oldest and the newest change.
+    pub first: Option<crate::time::Timestamp>,
+    pub last: Option<crate::time::Timestamp>,
+    /// Reading stopped before the end.
+    pub truncated: bool,
 }
 
 /// The virtual folder deleted entries live under: `/$DELETED/<id>/<original path>`,
@@ -326,6 +413,28 @@ pub trait FileSystem {
     fn deleted(&self, progress: Option<Progress<'_>>) -> Result<Vec<Entry>> {
         let _ = progress;
         Err(Error::new(code::FS_DELETED_UNSUPPORTED, self.kind().label().to_string()))
+    }
+
+    /// Does this file system keep a journal of changes [`FileSystem::changes`] reads?
+    fn supports_changes(&self) -> bool {
+        false
+    }
+
+    /// Every change the file system's journal still holds, oldest first, handed to
+    /// `visit` one by one (a journal holds millions). `progress` gets bytes read and
+    /// total. A volume whose journal is off gives no change and no error.
+    fn changes(&self, visit: &mut dyn FnMut(Change), progress: Option<Progress<'_>>) -> Result<ChangeStats> {
+        let _ = (visit, progress);
+        Err(Error::new(code::FS_CHANGES_UNSUPPORTED, self.kind().label().to_string()))
+    }
+
+    /// The names a directory's index still holds of entries it no longer lists (NTFS: the
+    /// slack of `$I30`): files deleted, renamed or moved away, with the times and the size
+    /// the index had for them. Each entry has `deleted` set, its path under the directory
+    /// itself and no content. Empty where the file system keeps none.
+    fn dir_slack(&self, path: &str) -> Result<Vec<Entry>> {
+        let _ = path;
+        Ok(Vec::new())
     }
 }
 
@@ -601,6 +710,20 @@ mod tests {
         crate::diag::set_quiet(true);
         assert_eq!(Glob::new("  ").unwrap_err().code, code::WALK_PATTERN_INVALID);
         assert_eq!(Glob::new("/").unwrap_err().code, code::WALK_PATTERN_INVALID);
+    }
+
+    #[test]
+    fn a_change_says_what_happened_by_its_reason() {
+        use change_reason as r;
+        let c = |reason: u32| Change { time: None, path: "/a/b.txt".into(), name: "b.txt".into(), path_complete: true, id: 40, sequence: 2, parent: 39, is_dir: false, reason, offset: 0 };
+        let made = c(r::FILE_CREATE | r::DATA_EXTEND | r::CLOSE);
+        assert!(made.created() && made.written() && !made.deleted() && !made.renamed_from() && !made.renamed_to());
+        assert_eq!(made.reasons(), "FILE_CREATE|DATA_EXTEND|CLOSE");
+        let gone = c(r::FILE_DELETE | r::CLOSE);
+        assert!(gone.deleted() && !gone.created() && !gone.written());
+        assert!(c(r::RENAME_OLD_NAME).renamed_from() && c(r::RENAME_NEW_NAME | r::CLOSE).renamed_to());
+        assert_eq!(c(r::SECURITY_CHANGE).reasons(), "SECURITY_CHANGE");
+        assert_eq!(ChangeStats::default().records, 0);
     }
 
     #[test]

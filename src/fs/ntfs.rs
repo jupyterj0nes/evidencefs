@@ -8,17 +8,18 @@
 //! times, size and streams, and its content is streamed from the old data runs when they
 //! are plain (not compressed) and the record has no attribute list.
 
-use std::io::Read;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, SeekFrom};
 use std::sync::{Arc, Mutex};
 
 use ntfs::indexes::NtfsFileNameIndex;
 use ntfs::structured_values::{NtfsFileAttributeFlags, NtfsFileNamespace, NtfsVolumeName};
-use ntfs::{Ntfs, NtfsAttributeType, NtfsFile};
+use ntfs::{Ntfs, NtfsAttributeType, NtfsFile, NtfsFileFlags, NtfsReadSeek};
 
 use crate::diag;
 use crate::error::{Error, Result};
 use crate::fs::mft::{self, Deleted};
-use crate::fs::{code as fscode, components, deleted_path, is_deleted_root, join, normalize, parse_deleted, Entry, EntryKind, FileSystem, FsKind, Progress, Sink, Stream, DELETED_DIR};
+use crate::fs::{code as fscode, components, deleted_path, is_deleted_root, join, normalize, parse_deleted, Change, ChangeStats, Entry, EntryKind, FileSystem, FsKind, Progress, Sink, Stream, DELETED_DIR};
 use crate::source::SharedReader;
 use crate::time::{Timestamp, Timestamps};
 
@@ -40,6 +41,13 @@ pub mod code {
         NTFS_DELETED_LISTED = 413, "the deleted entries of the volume were listed from the $MFT: how many, how many with content still readable";
         NTFS_DELETED_READ = 414, "reading a deleted file's clusters failed; the run points outside the volume or the image is truncated there, the bytes read so far are kept";
         NTFS_DELETED_RECORD = 415, "the $DELETED id is not a record number; use the number shown in the listing (`/$DELETED/1234/...`)";
+        NTFS_USN_NONE = 416, "the volume has no change journal ($Extend\\$UsnJrnl:$J): it was never turned on, or it was deleted; no change is listed";
+        NTFS_USN_STREAM = 417, "the change journal's $J stream could not be opened; its attributes are damaged, no change is listed";
+        NTFS_USN_READ = 418, "reading the change journal failed part-way; the records read so far were handed over";
+        NTFS_USN_LISTED = 419, "the change journal was read: records, bytes read, bytes released, first and last change";
+        NTFS_USN_MISPLACED = 420, "records of the change journal whose own number is not their place in it were left out; they are what an older journal left in the same clusters";
+        NTFS_SLACK_LISTED = 421, "the slack of a directory's index was read: index bytes, names the directory no longer lists";
+        NTFS_SLACK_TOO_LARGE = 422, "a directory's index is larger than the reader takes at once; its slack was not read";
     }
 }
 
@@ -54,6 +62,13 @@ pub struct NtfsFs {
 }
 
 const DOS_ONLY: Option<NtfsFileNamespace> = Some(NtfsFileNamespace::Dos);
+
+/// Largest directory index whose slack is read (the index of a directory of some
+/// hundreds of thousands of files).
+pub const MAX_INDEX_BYTES: u64 = 256 << 20;
+
+/// Folder a change is listed under when its directory is no longer known.
+pub use crate::fs::mft::ORPHAN_DIR;
 
 fn nt(t: ntfs::NtfsTime) -> Option<Timestamp> {
     Timestamp::from_nt(t.nt_timestamp())
@@ -308,6 +323,18 @@ impl FileSystem for NtfsFs {
         self.deleted_entries(progress)
     }
 
+    fn supports_changes(&self) -> bool {
+        true
+    }
+
+    fn changes(&self, visit: &mut dyn FnMut(Change), progress: Option<Progress<'_>>) -> Result<ChangeStats> {
+        self.usn_changes(visit, progress)
+    }
+
+    fn dir_slack(&self, path: &str) -> Result<Vec<Entry>> {
+        self.index_slack(path)
+    }
+
     fn metadata(&self, path: &str) -> Result<Entry> {
         if is_deleted_root(path) {
             return Ok(self.deleted_root_entry());
@@ -474,6 +501,230 @@ impl FileSystem for NtfsFs {
 }
 
 impl NtfsFs {
+    /// The path of the directory a reference names (empty for the root): the record must
+    /// still be that directory, by its sequence number. `None` when it has been used again
+    /// or cannot be read. `known` keeps what was already resolved.
+    fn dir_path(&self, r: &mut SharedReader, known: &mut HashMap<u64, Option<String>>, reference: u64, depth: usize) -> Option<String> {
+        let entry = reference & 0x0000_FFFF_FFFF_FFFF;
+        let seq = (reference >> 48) as u16;
+        if entry == 5 {
+            return Some(String::new());
+        }
+        if let Some(p) = known.get(&reference) {
+            return p.clone();
+        }
+        let found = (|| {
+            if depth > 128 {
+                return None;
+            }
+            let file = self.ntfs.file(r, entry).ok()?;
+            let now = file.sequence_number();
+            let in_use = file.flags().contains(NtfsFileFlags::IN_USE);
+            // a directory deleted since is one sequence further and still has its name
+            if !file.is_directory() || !(now == seq || (!in_use && now == seq.wrapping_add(1))) {
+                return None;
+            }
+            let name = [NtfsFileNamespace::Win32AndDos, NtfsFileNamespace::Win32, NtfsFileNamespace::Posix].into_iter().find_map(|ns| file.name(r, Some(ns), None)?.ok())?;
+            let parent = name.parent_directory_reference();
+            let up = self.dir_path(r, known, parent.file_record_number() | (parent.sequence_number() as u64) << 48, depth + 1)?;
+            Some(format!("{up}/{}", name.name().to_string_lossy()))
+        })();
+        known.insert(reference, found.clone());
+        found
+    }
+
+    /// Reads `$Extend/$UsnJrnl:$J` and hands every record to `visit` as a [`Change`].
+    fn usn_changes(&self, visit: &mut dyn FnMut(Change), mut progress: Option<Progress<'_>>) -> Result<ChangeStats> {
+        let mut guard = self.lock()?;
+        let r: &mut SharedReader = &mut guard;
+        let mut stats = ChangeStats::default();
+        let file = match self.navigate(r, "/$Extend/$UsnJrnl") {
+            Ok(f) => f,
+            Err(e) if e.code == fscode::FS_NOT_FOUND => {
+                diag::info(code::NTFS_USN_NONE, "no $Extend/$UsnJrnl");
+                return Ok(stats);
+            }
+            Err(e) => return Err(e),
+        };
+        let item = match file.data(r, "$J") {
+            Some(Ok(item)) => item,
+            Some(Err(e)) => return Err(Error::recorded(code::NTFS_USN_STREAM, e.to_string())),
+            None => {
+                diag::info(code::NTFS_USN_NONE, "$UsnJrnl has no $J stream");
+                return Ok(stats);
+            }
+        };
+        let attr = item.to_attribute().map_err(|e| Error::recorded(code::NTFS_USN_STREAM, e.to_string()))?;
+        let mut value = attr.value(r).map_err(|e| Error::recorded(code::NTFS_USN_STREAM, e.to_string()))?;
+        let total = value.len();
+        // The journal is a window that moves forward: what it left behind is released
+        // (sparse) and reads as zeros. The first cluster that is on the disk is looked
+        // for by halves, and the reading starts there.
+        let cs = self.ntfs.cluster_size() as u64;
+        let clusters = total.div_ceil(cs);
+        let on_disk = |value: &mut ntfs::attribute_value::NtfsAttributeValue<'_, '_>, r: &mut SharedReader, cluster: u64| value.seek(r, SeekFrom::Start(cluster * cs)).is_ok() && value.data_position().value().is_some();
+        let mut first = 0u64;
+        if clusters > 0 && !on_disk(&mut value, r, 0) {
+            let (mut lo, mut hi) = (0u64, clusters);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if on_disk(&mut value, r, mid) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            first = lo;
+        }
+        let start = (first * cs).min(total);
+        stats.released = start;
+        value.seek(r, SeekFrom::Start(start)).map_err(|e| Error::recorded(code::NTFS_USN_STREAM, e.to_string()))?;
+
+        let mut known: HashMap<u64, Option<String>> = HashMap::new();
+        let mut chunk = vec![0u8; 4 << 20];
+        let mut buf: Vec<u8> = Vec::with_capacity(chunk.len() + blockcarve::usn::MAX_RECORD);
+        // offset in the journal of the first byte of `buf`
+        let mut base = start;
+        loop {
+            let n = match value.read(r, &mut chunk) {
+                Ok(n) => n,
+                Err(e) => {
+                    diag::warn(code::NTFS_USN_READ, format!("after {} of {} bytes: {e}", stats.bytes, total - start));
+                    stats.truncated = true;
+                    0
+                }
+            };
+            let last = n == 0;
+            buf.extend_from_slice(&chunk[..n]);
+            stats.bytes += n as u64;
+            let mut found = Vec::new();
+            let kept = blockcarve::usn::scan(&buf, last, &mut |at, rec| found.push((at, rec)));
+            for (at, rec) in found {
+                // a record of this journal is where its own number says
+                if rec.usn != base + at as u64 {
+                    stats.misplaced += 1;
+                    continue;
+                }
+                let (path, path_complete) = match self.dir_path(r, &mut known, rec.parent_ref, 0) {
+                    Some(dir) => (format!("{dir}/{}", rec.name), true),
+                    None => (format!("/{ORPHAN_DIR}/{}", rec.name), false),
+                };
+                if !path_complete {
+                    stats.orphans += 1;
+                }
+                let time = Timestamp::from_nt(rec.timestamp_filetime);
+                if stats.first.is_none() {
+                    stats.first = time;
+                }
+                stats.last = time.or(stats.last);
+                stats.records += 1;
+                visit(Change { time, path, path_complete, id: rec.entry(), sequence: rec.sequence(), parent: rec.parent_entry(), is_dir: rec.is_dir(), reason: rec.reason, offset: rec.usn, name: rec.name });
+            }
+            base += kept as u64;
+            buf.drain(..kept);
+            if let Some(p) = progress.as_deref_mut() {
+                p(stats.bytes, total - start);
+            }
+            if last {
+                break;
+            }
+        }
+        if stats.misplaced > 0 {
+            diag::info(code::NTFS_USN_MISPLACED, format!("{} record(s)", stats.misplaced));
+        }
+        diag::info(
+            code::NTFS_USN_LISTED,
+            format!(
+                "{} record(s), {} read, {} released, {} to {}",
+                stats.records,
+                crate::volume::human_size(stats.bytes),
+                crate::volume::human_size(stats.released),
+                stats.first.map(|t| t.to_human()).unwrap_or_else(|| "?".into()),
+                stats.last.map(|t| t.to_human()).unwrap_or_else(|| "?".into())
+            ),
+        );
+        Ok(stats)
+    }
+
+    /// The names the index of the directory at `path` holds and the directory no longer
+    /// lists.
+    fn index_slack(&self, path: &str) -> Result<Vec<Entry>> {
+        let mut guard = self.lock()?;
+        let r: &mut SharedReader = &mut guard;
+        let dir = self.navigate(r, path)?;
+        if !dir.is_directory() {
+            return Err(Error::new(fscode::FS_NOT_A_DIR, path.to_string()));
+        }
+        let norm = normalize(path);
+        // what the directory lists, under every name it has for each file
+        let mut live: HashSet<String> = HashSet::new();
+        let index = dir.directory_index(r).map_err(|e| Error::recorded(code::NTFS_INDEX, format!("{path}: {e}")))?;
+        let mut entries = index.entries();
+        while let Some(entry) = entries.next(r) {
+            let Ok(entry) = entry else { break };
+            if let Some(Ok(key)) = entry.key() {
+                live.insert(key.name().to_string_lossy().to_lowercase());
+            }
+        }
+        // the blocks of the index, as they are on the disk
+        let mut data = Vec::new();
+        let mut it = dir.attributes();
+        while let Some(item) = it.next(r) {
+            let Ok(item) = item else { break };
+            let Ok(attr) = item.to_attribute() else { break };
+            if attr.ty().ok() != Some(NtfsAttributeType::IndexAllocation) {
+                continue;
+            }
+            if attr.value_length() > MAX_INDEX_BYTES {
+                diag::warn(code::NTFS_SLACK_TOO_LARGE, format!("{norm}: {} bytes", attr.value_length()));
+                return Ok(Vec::new());
+            }
+            let Ok(value) = attr.value(r) else { break };
+            let mut attached = value.attach(r);
+            let mut part = Vec::new();
+            if attached.read_to_end(&mut part).is_ok() {
+                data.extend(part);
+            }
+        }
+        // every name of every block that the directory does not list: what is past the
+        // live chain of a block, and the whole of a block the index has let go
+        let mut found: HashMap<(String, u64), blockcarve::ntfs::IndexName> = HashMap::new();
+        let mut pos = 0usize;
+        while pos + 512 <= data.len() {
+            match blockcarve::ntfs::index_names(&data[pos..]) {
+                Some((size, names)) => {
+                    for n in names {
+                        let lower = n.name.to_lowercase();
+                        if n.namespace == 2 || n.name == "." || live.contains(&lower) {
+                            continue;
+                        }
+                        let key = (lower, n.file_ref);
+                        // the copy written last says the most
+                        if found.get(&key).is_none_or(|old| n.mft_modified > old.mft_modified) {
+                            found.insert(key, n);
+                        }
+                    }
+                    pos += size.max(512);
+                }
+                None => pos += 4096,
+            }
+        }
+        let mut out: Vec<Entry> = found
+            .into_values()
+            .map(|n| {
+                let mut e = Entry::new(&join(&norm, &n.name), if n.is_dir() { EntryKind::Dir } else { EntryKind::File });
+                e.id = n.file_ref & 0x0000_FFFF_FFFF_FFFF;
+                e.size = if n.is_dir() { 0 } else { n.size };
+                e.times = Timestamps { created: Timestamp::from_nt(n.created), modified: Timestamp::from_nt(n.modified), accessed: Timestamp::from_nt(n.accessed), changed: Timestamp::from_nt(n.mft_modified) };
+                e.deleted = true;
+                e
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        diag::info(code::NTFS_SLACK_LISTED, format!("{norm}: {} index bytes, {} name(s)", data.len(), out.len()));
+        Ok(out)
+    }
+
     /// The deleted entries, scanning the `$MFT` the first time.
     pub fn deleted_entries(&self, progress: Option<Progress<'_>>) -> Result<Vec<Entry>> {
         let mut guard = self.lock()?;

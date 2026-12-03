@@ -15,6 +15,9 @@ fn lab(rel: &str) -> Option<std::path::PathBuf> {
     }
 }
 
+/// The disk of the lab's Windows server.
+const LAB_SERVER_DISK: &str = r"rangeforge-20261110\DEV-SRV01-disk\rf-1a1a0fd2c8e-dev-srv01-snap-1794340067-img-1794343164.vmdk";
+
 fn quiet() {
     evidencefs::diag::set_quiet(true);
     evidencefs::diag::drain();
@@ -439,7 +442,7 @@ fn rangeforge_linux_triage_is_read_through_one_decompressed_file() {
 #[test]
 fn rangeforge_vmdk_mounts_the_efi_system_partition() {
     quiet();
-    let Some(p) = lab(r"rangeforge-20261110\DEV-SRV01-disk\rf-1a1a0fd2c8e-dev-srv01-snap-1794340067-img-1794343164.vmdk") else { return };
+    let Some(p) = lab(LAB_SERVER_DISK) else { return };
     let opts = OpenOptions { snapshots: false, ..OpenOptions::default() };
     let ev = Evidence::open(&p, &opts).expect("opens");
     eprintln!("{}", ev.describe());
@@ -457,6 +460,103 @@ fn rangeforge_vmdk_mounts_the_efi_system_partition() {
     assert_eq!(head.len() as u64, boot.1);
     assert_eq!(&head[..2], b"MZ", "a PE image");
     assert!(files.iter().any(|(p, _)| p.to_ascii_lowercase().ends_with("/bcd")), "the boot configuration store");
+}
+
+/// The change journal of a real Windows volume: every record is where its own number says,
+/// the journal starts at the part of it that is on the disk, and a scheduled task that
+/// was registered and removed in the lab is there with both times.
+#[test]
+fn lab_server_change_journal_names_what_was_created_and_deleted() {
+    quiet();
+    let Some(p) = lab(LAB_SERVER_DISK) else { return };
+    let opts = OpenOptions { snapshots: false, ..OpenOptions::default() };
+    let ev = Evidence::open(&p, &opts).expect("opens");
+    let win = ev.mounts.iter().find(|m| m.fs.kind() == FsKind::Ntfs && m.fs.exists("/Windows/System32")).expect("the Windows volume");
+    assert!(win.fs.supports_changes());
+    let mut changes = Vec::new();
+    let mut prog = Vec::new();
+    let stats = win.fs.changes(&mut |c| changes.push(c), Some(&mut |a, b| prog.push((a, b)))).expect("the journal reads");
+    eprintln!("{stats:?}");
+    assert!(stats.records > 100_000, "a server two weeks old: {}", stats.records);
+    assert_eq!(stats.records as usize, changes.len());
+    assert_eq!(stats.misplaced, 0);
+    assert!(!stats.truncated);
+    assert!(stats.released > 0, "the journal has moved on from its start");
+    assert!(prog.last().is_some_and(|(a, b)| a == b && *b == stats.bytes));
+    assert!(changes.windows(2).all(|w| w[0].offset < w[1].offset), "in the order of the journal");
+    assert!(stats.first <= stats.last);
+    assert!(changes.iter().all(|c| !c.name.is_empty() && c.time.is_some() && c.path.ends_with(&c.name)));
+    assert!(changes.iter().filter(|c| !c.path_complete).all(|c| c.path.starts_with("/$OrphanFiles/")));
+    assert_eq!(changes.iter().filter(|c| !c.path_complete).count() as u64, stats.orphans);
+    // a task the lab registered and removed 15 seconds later
+    let tasks: Vec<&evidencefs::Change> = changes.iter().filter(|c| c.path.starts_with("/Windows/System32/Tasks/") && !c.path["/Windows/System32/Tasks/".len()..].contains('/')).collect();
+    for c in &tasks {
+        eprintln!("  {} {} {}", c.time.unwrap().to_human(), c.reasons(), c.path);
+    }
+    let born = tasks.iter().find(|c| c.created()).expect("a task registered while the journal ran");
+    assert!(born.path_complete && !born.is_dir);
+    let gone = tasks.iter().find(|c| c.deleted()).expect("a task removed while the journal ran");
+    let made = tasks.iter().find(|c| c.created() && c.id == gone.id && c.sequence == gone.sequence).expect("its creation is in the journal too");
+    assert!(made.time < gone.time);
+    assert!(!win.fs.exists(&gone.path), "it is not on the volume any more");
+    // the same twice
+    let mut again = Vec::new();
+    let stats2 = win.fs.changes(&mut |c| again.push(c), None).unwrap();
+    assert_eq!(stats, stats2);
+    assert_eq!(changes, again);
+}
+
+/// The slack of a directory index on a real volume: names the directory no longer lists,
+/// none of them one it does, and the same answer twice.
+#[test]
+fn lab_server_index_slack_holds_only_names_that_are_gone() {
+    quiet();
+    let Some(p) = lab(LAB_SERVER_DISK) else { return };
+    let opts = OpenOptions { snapshots: false, ..OpenOptions::default() };
+    let ev = Evidence::open(&p, &opts).expect("opens");
+    let win = ev.mounts.iter().find(|m| m.fs.kind() == FsKind::Ntfs && m.fs.exists("/Windows/System32")).expect("the Windows volume");
+    let mut total = 0;
+    for dir in ["/Windows/Temp", "/Windows/System32", "/Windows/System32/Tasks", "/Windows/Prefetch", "/Users", "/"] {
+        let live: Vec<String> = win.fs.read_dir(dir).unwrap().iter().map(|e| e.name.to_lowercase()).collect();
+        let slack = win.fs.dir_slack(dir).expect("the index reads");
+        eprintln!("{dir}: {} live, {} in the slack", live.len(), slack.len());
+        for e in slack.iter().take(8) {
+            eprintln!("  {} {} bytes, modified {}", e.path, e.size, e.times.modified.map(|t| t.to_human()).unwrap_or_default());
+        }
+        assert!(slack.iter().all(|e| e.deleted && !e.recoverable && e.id > 0 && e.parent().as_deref() == Some(dir)));
+        assert!(slack.iter().all(|e| !live.contains(&e.name.to_lowercase())), "a name the directory lists is not in its slack");
+        assert!(slack.iter().all(|e| e.times.created.is_some()));
+        assert_eq!(win.fs.dir_slack(dir).unwrap(), slack);
+        total += slack.len();
+    }
+    assert!(total > 0, "a Windows volume has names left in some index");
+    assert_eq!(win.fs.dir_slack("/Windows/System32/cmd.exe").unwrap_err().code, evidencefs::fs::code::FS_NOT_A_DIR);
+    assert_eq!(win.fs.dir_slack("/no/such/dir").unwrap_err().code, evidencefs::fs::code::FS_NOT_FOUND);
+}
+
+/// A volume with no change journal gives no change and no error; a file system with no
+/// journal says so.
+#[test]
+fn a_volume_without_a_journal_gives_no_change() {
+    quiet();
+    if let Some(p) = lab(r"mixed-intake\carvelab.vhd") {
+        let ev = Evidence::open(&p, &OpenOptions::default()).expect("opens");
+        let live = &ev.mounts[0];
+        let mut n = 0u64;
+        let stats = live.fs.changes(&mut |_| n += 1, None).expect("no journal is not an error");
+        eprintln!("{stats:?}");
+        assert_eq!(stats.records, n);
+        assert!(live.fs.dir_slack("/").is_ok());
+    }
+    let dir = std::env::temp_dir().join(format!("efs-nojournal-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), b"x").unwrap();
+    let ev = Evidence::open(&dir, &OpenOptions::default()).expect("a folder opens");
+    let fs = &ev.mounts[0].fs;
+    assert!(!fs.supports_changes());
+    assert_eq!(fs.changes(&mut |_| {}, None).unwrap_err().code, evidencefs::fs::code::FS_CHANGES_UNSUPPORTED);
+    assert!(fs.dir_slack("/").unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An exFAT card image made on LEO-LNX01 with mkfs.exfat and the exfat-fuse driver: every

@@ -128,6 +128,13 @@ Every code evidencefs can record, with what it means and what to do about it. Th
 | `EF413_NTFS_DELETED_LISTED` | the deleted entries of the volume were listed from the $MFT: how many, how many with content still readable |
 | `EF414_NTFS_DELETED_READ` | reading a deleted file's clusters failed; the run points outside the volume or the image is truncated there, the bytes read so far are kept |
 | `EF415_NTFS_DELETED_RECORD` | the $DELETED id is not a record number; use the number shown in the listing (`/$DELETED/1234/...`) |
+| `EF416_NTFS_USN_NONE` | the volume has no change journal ($Extend\$UsnJrnl:$J): it was never turned on, or it was deleted; no change is listed |
+| `EF417_NTFS_USN_STREAM` | the change journal's $J stream could not be opened; its attributes are damaged, no change is listed |
+| `EF418_NTFS_USN_READ` | reading the change journal failed part-way; the records read so far were handed over |
+| `EF419_NTFS_USN_LISTED` | the change journal was read: records, bytes read, bytes released, first and last change |
+| `EF420_NTFS_USN_MISPLACED` | records of the change journal whose own number is not their place in it were left out; they are what an older journal left in the same clusters |
+| `EF421_NTFS_SLACK_LISTED` | the slack of a directory's index was read: index bytes, names the directory no longer lists |
+| `EF422_NTFS_SLACK_TOO_LARGE` | a directory's index is larger than the reader takes at once; its slack was not read |
 | `EF430_MFT_RECORD_SIZE` | the $MFT record size is not 1024 or 4096 bytes; the volume's boot sector is unusual or the file given is not an $MFT, nothing was parsed |
 | `EF431_MFT_BAD_FIXUP` | a FILE record's update sequence does not match its sectors; the record is torn (half-written) and was skipped |
 | `EF432_MFT_BAD_HEADER` | a record has no FILE signature or an impossible header; it is unused space or damage and was skipped |
@@ -194,6 +201,7 @@ Every code evidencefs can record, with what it means and what to do about it. Th
 | `EF616_FS_DELETED_NOT_FOUND` | no deleted entry has that record or inode number under $DELETED; list $DELETED to see the ones there are |
 | `EF617_FS_DELETED_UNRECOVERABLE` | the deleted entry's metadata is listed but its content cannot be read back: a directory, clusters reused or unknown, compressed data, or a bare $MFT without the volume |
 | `EF618_FS_DELETED_LISTED` | the deleted entries of a file system were listed: how many, how many recoverable |
+| `EF619_FS_CHANGES_UNSUPPORTED` | this file system keeps no journal of changes that the reader can list (folders, zips, FAT, XFS); an NTFS volume does while its change journal is on, open the image instead of a copied tree |
 | `EF650_EXTRACT_DEST_CREATE` | the destination folder could not be created; check the path, permissions and free space |
 | `EF651_EXTRACT_WRITE` | writing the copy failed; the disk is full, the path is too long, or the file is locked |
 | `EF652_EXTRACT_READ` | reading the source failed part-way; the copy is incomplete and was removed |
