@@ -27,6 +27,7 @@ pub mod code {
         EXT_NAME_UNDECODABLE = 455, "a file name is not UTF-8; it is shown lossily";
         EXT_LINK_TARGET = 456, "a symbolic link's target could not be read; the entry is listed as a link without a target";
         EXT_PATH = 457, "a path is not valid for ext4-view (empty component, NUL byte); it was refused";
+        EXT_JOURNAL_NOT_REPLAYED = 470, "the volume was not unmounted cleanly and its journal is of a kind the driver cannot replay (no 64-bit block numbers or no v3 checksums, as file systems made before about 2016 have); the volume is read as it is on disk, as `mount -o ro,noload` does: what was only in the journal is missing or older";
     }
 }
 
@@ -37,6 +38,76 @@ pub struct ExtFs {
     label: Option<String>,
     uuid: String,
     recovery: Mutex<Option<Arc<Recovery>>>,
+}
+
+/// Where the superblock is, and how long.
+const SUPERBLOCK_AT: u64 = 1024;
+const SUPERBLOCK_LEN: usize = 1024;
+
+/// CRC-32C as ext4 keeps it: seeded with all ones, and not inverted at the end.
+fn crc32c_raw(data: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for b in data {
+        crc ^= u32::from(*b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0x82F6_3B78 } else { crc >> 1 };
+        }
+    }
+    crc
+}
+
+/// Takes from a superblock the flag that says its journal has to be replayed
+/// (`needs_recovery`), and writes its checksum again when it has one. Returns
+/// whether the flag was there.
+fn without_recovery(sb: &mut [u8; SUPERBLOCK_LEN]) -> bool {
+    const MAGIC: usize = 0x38;
+    const INCOMPAT: usize = 0x60;
+    const RO_COMPAT: usize = 0x64;
+    const CHECKSUM: usize = 0x3FC;
+    let u32_at = |sb: &[u8; SUPERBLOCK_LEN], at: usize| u32::from_le_bytes([sb[at], sb[at + 1], sb[at + 2], sb[at + 3]]);
+    if sb[MAGIC] != 0x53 || sb[MAGIC + 1] != 0xEF {
+        return false;
+    }
+    let incompat = u32_at(sb, INCOMPAT);
+    if incompat & 0x4 == 0 {
+        return false;
+    }
+    sb[INCOMPAT..INCOMPAT + 4].copy_from_slice(&(incompat & !0x4).to_le_bytes());
+    if u32_at(sb, RO_COMPAT) & 0x400 != 0 {
+        let crc = crc32c_raw(&sb[..CHECKSUM]);
+        sb[CHECKSUM..].copy_from_slice(&crc.to_le_bytes());
+    }
+    true
+}
+
+/// A volume read as it is on disk, its journal left alone: the reader of the
+/// volume with the superblock of [`without_recovery`] over the one it has.
+struct Unreplayed {
+    inner: SharedReader,
+    superblock: [u8; SUPERBLOCK_LEN],
+}
+
+impl ext4_view::Ext4Read for Unreplayed {
+    fn read(&mut self, start_byte: u64, dst: &mut [u8]) -> std::result::Result<(), Box<dyn core::error::Error + Send + Sync + 'static>> {
+        ext4_view::Ext4Read::read(&mut self.inner, start_byte, dst)?;
+        let end = start_byte + dst.len() as u64;
+        let (from, to) = (start_byte.max(SUPERBLOCK_AT), end.min(SUPERBLOCK_AT + SUPERBLOCK_LEN as u64));
+        if from < to {
+            dst[(from - start_byte) as usize..(to - start_byte) as usize].copy_from_slice(&self.superblock[(from - SUPERBLOCK_AT) as usize..(to - SUPERBLOCK_AT) as usize]);
+        }
+        Ok(())
+    }
+}
+
+/// Opens a volume the driver refused, without its journal: only one that says
+/// its journal has to be replayed, the one thing this changes.
+fn load_unreplayed(volume: &SharedReader) -> Option<Ext4> {
+    let mut superblock = [0u8; SUPERBLOCK_LEN];
+    volume.read_at(SUPERBLOCK_AT, &mut superblock).ok()?;
+    if !without_recovery(&mut superblock) {
+        return None;
+    }
+    Ext4::load(Box::new(Unreplayed { inner: volume.clone(), superblock })).ok()
 }
 
 fn ts(t: ext4_view::Timestamp) -> Timestamp {
@@ -56,7 +127,17 @@ impl ExtFs {
     /// Opens the volume whose first byte is the start of the partition.
     pub fn open(volume: SharedReader, label_for_logs: &str) -> Result<Self> {
         let reader = volume.clone();
-        let fs = Ext4::load(Box::new(volume)).map_err(|e| Error::recorded(code::EXT_OPEN, format!("{label_for_logs}: {e}")))?;
+        let fs = match Ext4::load(Box::new(volume)) {
+            Ok(fs) => fs,
+            // a journal the driver cannot replay: the volume as it is on disk
+            Err(e) => match load_unreplayed(&reader) {
+                Some(fs) => {
+                    diag::warn(code::EXT_JOURNAL_NOT_REPLAYED, format!("{label_for_logs}: {e}"));
+                    fs
+                }
+                None => return Err(Error::recorded(code::EXT_OPEN, format!("{label_for_logs}: {e}"))),
+            },
+        };
         let label = fs.label().to_str().ok().map(|s| s.trim_end_matches('\0').to_string()).filter(|s| !s.is_empty());
         let uuid = format!("{}", fs.uuid());
         diag::info(code::EXT_OPENED, format!("{label_for_logs}: label {:?}, uuid {uuid}", label.as_deref().unwrap_or("")));
@@ -273,6 +354,50 @@ mod tests {
         let r = SharedReader::from_bytes(vec![0u8; 1 << 20]);
         assert_eq!(ExtFs::open(r, "test").unwrap_err().code, code::EXT_OPEN);
         crate::diag::drain();
+    }
+
+    #[test]
+    fn a_superblock_is_read_without_its_recovery_flag() {
+        // the check value of CRC-32C, without the inversion ext4 leaves out
+        assert_eq!(crc32c_raw(b"123456789"), !0xE306_9283);
+        let mut sb = [0u8; SUPERBLOCK_LEN];
+        sb[0x38] = 0x53;
+        sb[0x39] = 0xEF;
+        // extents, 64bit, and the journal to replay; no checksums
+        sb[0x60..0x64].copy_from_slice(&(0x40u32 | 0x80 | 0x4).to_le_bytes());
+        let mut plain = sb;
+        assert!(without_recovery(&mut plain));
+        assert_eq!(u32::from_le_bytes(plain[0x60..0x64].try_into().unwrap()), 0x40 | 0x80);
+        assert_eq!(&plain[0x3FC..], &[0, 0, 0, 0], "no checksum where the volume has none");
+        assert!(!without_recovery(&mut plain), "nothing to take the second time");
+        // with metadata checksums the checksum is written again
+        sb[0x64..0x68].copy_from_slice(&0x400u32.to_le_bytes());
+        assert!(without_recovery(&mut sb));
+        assert_eq!(u32::from_le_bytes(sb[0x3FC..].try_into().unwrap()), crc32c_raw(&sb[..0x3FC]));
+        // what is not a superblock is left alone
+        let mut other = [0xFFu8; SUPERBLOCK_LEN];
+        assert!(!without_recovery(&mut other));
+        assert_eq!(other, [0xFFu8; SUPERBLOCK_LEN]);
+    }
+
+    #[test]
+    fn an_unreplayed_volume_shows_the_other_superblock_and_nothing_else() {
+        let mut disk = vec![0xAAu8; 8192];
+        disk[1024..2048].fill(0xBB);
+        let mut r = Unreplayed { inner: SharedReader::from_bytes(disk), superblock: [0xCC; SUPERBLOCK_LEN] };
+        let mut all = vec![0u8; 8192];
+        ext4_view::Ext4Read::read(&mut r, 0, &mut all).unwrap();
+        assert!(all[..1024].iter().all(|b| *b == 0xAA) && all[1024..2048].iter().all(|b| *b == 0xCC) && all[2048..].iter().all(|b| *b == 0xAA));
+        // a read that starts inside it, one that ends inside it, one beside it
+        let mut part = [0u8; 100];
+        ext4_view::Ext4Read::read(&mut r, 2000, &mut part).unwrap();
+        assert!(part[..48].iter().all(|b| *b == 0xCC) && part[48..].iter().all(|b| *b == 0xAA));
+        ext4_view::Ext4Read::read(&mut r, 1000, &mut part).unwrap();
+        assert!(part[..24].iter().all(|b| *b == 0xAA) && part[24..].iter().all(|b| *b == 0xCC));
+        ext4_view::Ext4Read::read(&mut r, 4096, &mut part).unwrap();
+        assert!(part.iter().all(|b| *b == 0xAA));
+        // a volume that asks for no replay is not opened this way
+        assert!(load_unreplayed(&SharedReader::from_bytes(vec![0u8; 1 << 16])).is_none());
     }
 
     #[test]

@@ -168,6 +168,7 @@ Every code evidencefs can record, with what it means and what to do about it. Th
 | `EF467_EXT_TOO_MANY_GROUPS` | the superblock declares more block groups than the limit; the volume is refused for recovery |
 | `EF468_EXT_JOURNAL_TRUNCATED` | the journal is longer than the block limit; the part beyond was not read |
 | `EF469_EXT_RECOVER_NOT_REGULAR` | the inode of a deleted name is not a regular file in its journal copy (a directory, a device); only regular files are recovered |
+| `EF470_EXT_JOURNAL_NOT_REPLAYED` | the volume was not unmounted cleanly and its journal is of a kind the driver cannot replay (no 64-bit block numbers or no v3 checksums, as file systems made before about 2016 have); the volume is read as it is on disk, as `mount -o ro,noload` does: what was only in the journal is missing or older |
 | `EF500_XFS_OPEN` | the volume's superblock could not be parsed as XFS; the offset is wrong or the superblock is damaged (XFS keeps a copy in every allocation group) |
 | `EF501_XFS_LOOKUP` | a path could not be resolved; a directory block on the way is damaged |
 | `EF502_XFS_INODE` | an inode could not be read; the inode chunk is damaged or fails its CRC, the entry is listed without times |
