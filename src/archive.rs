@@ -168,11 +168,20 @@ impl TempDir {
         let base = base.map(|p| p.to_path_buf()).unwrap_or_else(std::env::temp_dir);
         let hint: String = hint.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(32).collect();
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-        for attempt in 0..100u32 {
-            let path = base.join(format!("evidencefs-{}-{}-{nanos:x}{attempt}", std::process::id(), hint));
-            match std::fs::create_dir_all(&path) {
-                Ok(()) if std::fs::read_dir(&path).map(|mut d| d.next().is_none()).unwrap_or(false) => return Ok(TempDir { path, keep: false }),
-                Ok(()) => continue,
+        // The folder is made with `create_dir`, which fails when the name is taken: two callers,
+        // in one process or in two, can never be given the same folder. (Making it with
+        // `create_dir_all` and then looking whether it was empty let two callers that asked in
+        // the same instant share one, and the files of one evidence ended up in the other.)
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if let Err(e) = std::fs::create_dir_all(&base) {
+            return Err(Error::recorded(code::ARCHIVE_TEMP_DIR, format!("{}: {e}", base.display())));
+        }
+        for _ in 0..1000u32 {
+            let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = base.join(format!("evidencefs-{}-{}-{nanos:x}-{n}", std::process::id(), hint));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(TempDir { path, keep: false }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(Error::recorded(code::ARCHIVE_TEMP_DIR, format!("{}: {e}", path.display()))),
             }
         }
@@ -424,6 +433,41 @@ pub(crate) mod tests {
         if let Err(e) = bad {
             assert_eq!(e.code, code::ARCHIVE_TEMP_DIR);
         }
+    }
+
+    #[test]
+    fn folders_asked_for_at_once_under_one_name_are_never_the_same_folder() {
+        crate::diag::set_quiet(true);
+        let base = tmpdir("tempdir-at-once");
+        // 32 threads, 50 folders each, all with the same hint: every caller must get a folder
+        // of its own, and what one writes into its folder is never seen in another's.
+        let made: Vec<Vec<(std::path::PathBuf, String)>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..32)
+                .map(|t| {
+                    let base = base.clone();
+                    sc.spawn(move || {
+                        (0..50)
+                            .map(|i| {
+                                let mut d = TempDir::new(Some(&base), "the same name for every caller").unwrap();
+                                d.keep();
+                                assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0, "a folder handed over is empty");
+                                let mark = format!("{t}-{i}");
+                                std::fs::write(d.path().join("mark"), &mark).unwrap();
+                                (d.path().to_path_buf(), mark)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let all: Vec<_> = made.into_iter().flatten().collect();
+        let names: std::collections::HashSet<_> = all.iter().map(|(p, _)| p.clone()).collect();
+        assert_eq!(names.len(), 32 * 50, "two callers were given the same folder");
+        for (p, mark) in &all {
+            assert_eq!(&std::fs::read_to_string(p.join("mark")).unwrap(), mark, "{}", p.display());
+        }
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]
