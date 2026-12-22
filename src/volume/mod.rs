@@ -140,6 +140,12 @@ pub struct Volume {
     pub type_id: String,
     /// GPT partition name, if any.
     pub name: Option<String>,
+    /// The disk signature of an MBR disk (the four bytes at 0x1B8 of its first sector, as they
+    /// are on disk), on its primary and logical partitions; None on any other table.
+    pub mbr_signature: Option<[u8; 4]>,
+    /// The unique GUID of a GPT partition (bytes 16..32 of its entry, as they are on disk);
+    /// None on any other table.
+    pub gpt_guid: Option<[u8; 16]>,
 }
 
 impl Volume {
@@ -156,6 +162,19 @@ impl Volume {
     /// A reader over this partition's bytes.
     pub fn reader(&self, image: &SharedReader) -> SharedReader {
         image.view(self.offset, self.size)
+    }
+
+    /// The bytes Windows writes for this partition in the values of `HKLM\SYSTEM\MountedDevices`
+    /// (`\DosDevices\C:`, `\??\Volume{...}`): on an MBR disk the disk signature and the first
+    /// byte of the partition (12 bytes, little-endian), on a GPT disk `DMIO:ID:` and the unique
+    /// GUID of the partition (24 bytes). A value with exactly these bytes names this partition.
+    /// None for a volume with no table (a whole-disk volume, one found at a common offset).
+    pub fn mounted_devices_data(&self) -> Option<Vec<u8>> {
+        match (self.table, self.mbr_signature, self.gpt_guid) {
+            (Table::Mbr | Table::MbrLogical, Some(sig), _) => Some([&sig[..], &self.offset.to_le_bytes()[..]].concat()),
+            (Table::Gpt, _, Some(guid)) => Some([&b"DMIO:ID:"[..], &guid[..]].concat()),
+            _ => None,
+        }
     }
 }
 
@@ -326,7 +345,8 @@ fn gpt_entries(r: &SharedReader, hdr_off: u64, sector: u64, image_size: u64, lab
         if (last + 1) * sector > image_size {
             diag::warn(code::PART_GPT_ENTRY_PAST_END, format!("{label}: entry {i} ends at LBA {last}, clipped to the image"));
         }
-        out.push(Volume { index: 0, offset, size, kind: sniff(r, offset), table: Table::Gpt, type_id: gpt_type_name(&type_guid), name: utf16le_name(&e[56..128.min(e.len())]) });
+        let unique: [u8; 16] = e[16..32].try_into().expect("16 bytes");
+        out.push(Volume { index: 0, offset, size, kind: sniff(r, offset), table: Table::Gpt, type_id: gpt_type_name(&type_guid), name: utf16le_name(&e[56..128.min(e.len())]), mbr_signature: None, gpt_guid: Some(unique) });
     }
     Some(out)
 }
@@ -366,6 +386,7 @@ pub fn list_volumes(r: &SharedReader) -> Vec<Volume> {
                 }
             }
         } else {
+            let signature: [u8; 4] = mbr[0x1B8..0x1BC].try_into().expect("4 bytes");
             let mut extended: Vec<u64> = Vec::new();
             for i in 0..4 {
                 let e = &mbr[446 + i * 16..446 + (i + 1) * 16];
@@ -384,7 +405,7 @@ pub fn list_volumes(r: &SharedReader) -> Vec<Volume> {
                     diag::warn(code::PART_MBR_ENTRY_PAST_END, format!("{label}: entry {i} type {ptype:02x} at LBA {lba}"));
                     continue;
                 }
-                out.push(Volume { index: 0, offset, size: (sectors * 512).min(image_size - offset), kind: sniff(r, offset), table: Table::Mbr, type_id: format!("{ptype:02x}"), name: None });
+                out.push(Volume { index: 0, offset, size: (sectors * 512).min(image_size - offset), kind: sniff(r, offset), table: Table::Mbr, type_id: format!("{ptype:02x}"), name: None, mbr_signature: Some(signature), gpt_guid: None });
             }
             for ext_start in extended {
                 diag::info(code::PART_MBR_EXTENDED, format!("{label}: extended partition at {ext_start:#x}"));
@@ -408,7 +429,7 @@ pub fn list_volumes(r: &SharedReader) -> Vec<Volume> {
                     if ptype != 0 && lba != 0 {
                         let offset = ebr_off + lba * 512;
                         if offset < image_size {
-                            out.push(Volume { index: 0, offset, size: (sectors * 512).min(image_size - offset), kind: sniff(r, offset), table: Table::MbrLogical, type_id: format!("{ptype:02x}"), name: None });
+                            out.push(Volume { index: 0, offset, size: (sectors * 512).min(image_size - offset), kind: sniff(r, offset), table: Table::MbrLogical, type_id: format!("{ptype:02x}"), name: None, mbr_signature: Some(signature), gpt_guid: None });
                         } else {
                             diag::warn(code::PART_MBR_ENTRY_PAST_END, format!("{label}: logical partition at {offset:#x}"));
                         }
@@ -428,7 +449,7 @@ pub fn list_volumes(r: &SharedReader) -> Vec<Volume> {
     if out.is_empty() {
         let kind = sniff(r, 0);
         if kind != VolumeKind::Unknown {
-            out.push(Volume { index: 0, offset: 0, size: image_size, kind, table: Table::Whole, type_id: String::new(), name: None });
+            out.push(Volume { index: 0, offset: 0, size: image_size, kind, table: Table::Whole, type_id: String::new(), name: None, mbr_signature: None, gpt_guid: None });
         }
     }
     if !out.iter().any(|v| v.kind.is_readable()) {
@@ -439,7 +460,7 @@ pub fn list_volumes(r: &SharedReader) -> Vec<Volume> {
             let kind = sniff(r, offset);
             if kind.is_readable() {
                 diag::warn(code::PART_FALLBACK_OFFSET, format!("{label}: {} at {offset:#x}", kind.label()));
-                out.push(Volume { index: 0, offset, size: image_size - offset, kind, table: Table::Fallback, type_id: String::new(), name: None });
+                out.push(Volume { index: 0, offset, size: image_size - offset, kind, table: Table::Fallback, type_id: String::new(), name: None, mbr_signature: None, gpt_guid: None });
             }
         }
     }
@@ -595,7 +616,7 @@ pub(crate) mod tests {
         stamp_ext(&mut img, 300 * 512);
         let vols = list_volumes(&SharedReader::from_bytes(img));
         assert_eq!(vols.len(), 2);
-        assert_eq!(vols[0], Volume { index: 0, offset: 64 * 512, size: 200 * 512, kind: VolumeKind::Ntfs, table: Table::Mbr, type_id: "07".into(), name: None });
+        assert_eq!(vols[0], Volume { index: 0, offset: 64 * 512, size: 200 * 512, kind: VolumeKind::Ntfs, table: Table::Mbr, type_id: "07".into(), name: None, mbr_signature: Some([0; 4]), gpt_guid: None });
         assert_eq!(vols[1].kind, VolumeKind::Ext);
         assert_eq!(vols[1].index, 1);
         assert_eq!(vols[1].dir_name(), "partition_1");
@@ -672,6 +693,49 @@ pub(crate) mod tests {
         assert_eq!(vols[2].kind, VolumeKind::Lvm);
         assert_eq!(vols[2].name, None);
         assert!(!crate::diag::has(code::PART_FS_UNSUPPORTED), "FAT is read now");
+    }
+
+    /// The partitions of a disk carry what Windows writes for them in `MountedDevices`: the
+    /// values are those of the public Szechuan Sauce images (DC01, MBR; the desktop, GPT).
+    #[test]
+    fn partitions_carry_the_bytes_windows_writes_for_them_in_mounted_devices() {
+        quiet();
+        // MBR: the signature at 0x1B8 and the first byte of each partition
+        let mut img = blank(1200);
+        mbr_entry(&mut img, 0, 0x07, 64, 200);
+        mbr_entry(&mut img, 1, 0x07, 400, 300);
+        img[0x1B8..0x1BC].copy_from_slice(&[0xb3, 0x83, 0xd7, 0xb5]);
+        stamp_ntfs(&mut img, 64 * 512);
+        stamp_ntfs(&mut img, 400 * 512);
+        let vols = list_volumes(&SharedReader::from_bytes(img));
+        assert_eq!(vols[1].mbr_signature, Some([0xb3, 0x83, 0xd7, 0xb5]));
+        assert_eq!(vols[1].gpt_guid, None);
+        let mut want = vec![0xb3, 0x83, 0xd7, 0xb5];
+        want.extend_from_slice(&(400u64 * 512).to_le_bytes());
+        assert_eq!(vols[1].mounted_devices_data(), Some(want));
+        // (DC01's C: is `b3 83 d7 b5 00 00 f0 15 00 00 00 00`: the partition at 0x15F00000)
+        let dc01 = Volume { index: 1, offset: 0x15F0_0000, size: 1, kind: VolumeKind::Ntfs, table: Table::Mbr, type_id: "07".into(), name: None, mbr_signature: Some([0xb3, 0x83, 0xd7, 0xb5]), gpt_guid: None };
+        assert_eq!(dc01.mounted_devices_data().unwrap(), [0xb3, 0x83, 0xd7, 0xb5, 0x00, 0x00, 0xf0, 0x15, 0x00, 0x00, 0x00, 0x00]);
+
+        // GPT: DMIO:ID: and the unique GUID of the entry, as it is on disk
+        let mut img = blank(1200);
+        gpt(&mut img, &[(GPT_BASIC_DATA_GUID, 300, 699, "Basic data partition")]);
+        let guid = [0xb0, 0x0d, 0xf7, 0x26, 0x94, 0x68, 0x1d, 0x4b, 0x8f, 0x05, 0x4c, 0xb8, 0x9f, 0x10, 0x6a, 0xc5];
+        img[1024 + 16..1024 + 32].copy_from_slice(&guid);
+        stamp_ntfs(&mut img, 300 * 512);
+        let vols = list_volumes(&SharedReader::from_bytes(img));
+        assert_eq!(vols[0].gpt_guid, Some(guid));
+        assert_eq!(vols[0].mbr_signature, None, "the protective MBR is not the disk's signature");
+        let mut want = b"DMIO:ID:".to_vec();
+        want.extend_from_slice(&guid);
+        assert_eq!(vols[0].mounted_devices_data(), Some(want));
+
+        // a volume with no table has nothing Windows would have written
+        let mut img = blank(300);
+        stamp_ntfs(&mut img, 0);
+        let vols = list_volumes(&SharedReader::from_bytes(img));
+        assert_eq!(vols[0].table, Table::Whole);
+        assert_eq!(vols[0].mounted_devices_data(), None);
     }
 
     #[test]
