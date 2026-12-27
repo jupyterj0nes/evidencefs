@@ -4,6 +4,7 @@
 
 pub mod cortexfs;
 pub mod exfat;
+pub mod iso9660;
 pub mod ext;
 pub mod fat;
 pub mod extjournal;
@@ -59,6 +60,7 @@ pub enum FsKind {
     Fat,
     /// exFAT (SDXC cards, USB sticks and external disks).
     ExFat,
+    Iso9660,
 }
 
 impl FsKind {
@@ -73,12 +75,13 @@ impl FsKind {
             FsKind::Tar => "tar",
             FsKind::Fat => "FAT",
             FsKind::ExFat => "exFAT",
+            FsKind::Iso9660 => "ISO 9660",
         }
     }
 
     /// Does name lookup ignore case?
     pub fn case_insensitive(&self) -> bool {
-        matches!(self, FsKind::Ntfs | FsKind::Zip | FsKind::Folder | FsKind::Tar | FsKind::Fat | FsKind::ExFat)
+        matches!(self, FsKind::Ntfs | FsKind::Zip | FsKind::Folder | FsKind::Tar | FsKind::Fat | FsKind::ExFat | FsKind::Iso9660)
     }
 }
 

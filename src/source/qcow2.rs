@@ -256,7 +256,7 @@ impl Qcow2Reader {
         if got < raw.len() {
             return Err("QCOW2 image: the L1 table is cut short (a truncated image?)".to_string());
         }
-        let l1 = raw.chunks_exact(8).map(|c| be64(c, 0)).collect();
+        let l1 = raw.as_chunks::<8>().0.iter().map(|c| be64(c, 0)).collect();
 
         let backing = match &h.backing {
             None => None,
@@ -812,15 +812,30 @@ mod tests {
     /// image, not in the folder the tool runs from.
     #[test]
     fn backing_file_is_relative_to_the_image() {
-        let here = std::env::current_dir().unwrap();
-        let name = format!("evidencefs-qcow2-cwd-{}.img", std::process::id());
-        std::fs::write(here.join(&name), b"x").unwrap();
-        let found = find_backing(&tmp("somewhere.qcow2"), &name);
-        std::fs::remove_file(here.join(&name)).unwrap();
-        assert_eq!(found, None);
-        std::fs::write(tmp("next-to-it.img"), b"x").unwrap();
-        assert_eq!(find_backing(&tmp("somewhere.qcow2"), "next-to-it.img"), Some(tmp("next-to-it.img")));
-        assert_eq!(find_backing(&tmp("somewhere.qcow2"), r"C:\vms\next-to-it.img"), Some(tmp("next-to-it.img")));
+        // A read-only checkout is valid. Place the decoy in a child process's
+        // working directory so no other test sees a changed working directory.
+        const CHILD: &str = "EVIDENCEFS_QCOW2_CWD_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let cwd = tempfile::tempdir().unwrap();
+            std::fs::write(cwd.path().join("decoy.img"), b"x").unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(cwd.path())
+                .env(CHILD, "1")
+                .arg("backing_file_is_relative_to_the_image")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        let images = tempfile::tempdir().unwrap();
+        let image = images.path().join("somewhere.qcow2");
+        assert!(Path::new("decoy.img").is_file());
+        assert_eq!(find_backing(&image, "decoy.img"), None);
+        let sibling = images.path().join("next-to-it.img");
+        std::fs::write(&sibling, b"y").unwrap();
+        assert_eq!(find_backing(&image, "next-to-it.img"), Some(sibling.clone()));
+        assert_eq!(find_backing(&image, r"C:\vms\next-to-it.img"), Some(sibling));
     }
 
     #[test]

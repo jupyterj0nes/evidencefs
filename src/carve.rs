@@ -359,7 +359,7 @@ pub fn validate(reader: &SharedReader, kind: CarveKind, offset: u64, window: &[u
         CarveKind::Prefetch => {
             let c = blockcarve::prefetch::candidate(window)?;
             let name = if c.version.is_some() && window.len() >= 76 {
-                let units: Vec<u16> = window[16..76].chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]])).take_while(|&u| u != 0).collect();
+                let units: Vec<u16> = window[16..76].as_chunks::<2>().0.iter().map(|x| u16::from_le_bytes([x[0], x[1]])).take_while(|&u| u != 0).collect();
                 String::from_utf16_lossy(&units)
             } else {
                 String::new()

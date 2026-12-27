@@ -368,7 +368,7 @@ impl Volume {
             let ind = u32le(&inode.block, 48) as u64;
             if ind != 0 && ind < self.geo.blocks_count {
                 if let Ok(b) = self.read_block(ind) {
-                    for (i, c) in b.chunks_exact(4).enumerate() {
+                    for (i, c) in b.as_chunks::<4>().0.iter().enumerate() {
                         let p = u32le(c, 0) as u64;
                         if p != 0 && p < self.geo.blocks_count {
                             out.push(Extent { logical: 12 + i as u32, len: 1, physical: p });

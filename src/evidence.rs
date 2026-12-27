@@ -254,6 +254,12 @@ impl Evidence {
                         diag::warn(code::EVIDENCE_VOLUME_SKIPPED, format!("{label}: {e}"));
                     }
                 },
+                VolumeKind::Iso9660 => match fs::iso9660::IsoFs::open(view) {
+                    Ok(fs) => self.add_mount(&label, Box::new(fs), MountSource::Volume(v.clone())),
+                    Err(e) => {
+                        diag::warn(code::EVIDENCE_VOLUME_SKIPPED, format!("{label}: {e}"));
+                    }
+                },
                 VolumeKind::ExFat => match fs::exfat::ExFatFs::open(view, &label) {
                     Ok(fs) => self.add_mount(&label, Box::new(fs), MountSource::Volume(v.clone())),
                     Err(e) => {

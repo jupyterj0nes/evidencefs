@@ -61,12 +61,13 @@ impl fmt::Display for Code {
 
 /// Declares a module's codes and its `CODES` list:
 ///
-/// ```ignore
+/// ```rust
 /// pub mod code {
 ///     evidencefs::codes! {
 ///         IMAGE_NOT_FOUND = 1, "the image file does not exist";
 ///     }
 /// }
+/// assert_eq!(code::IMAGE_NOT_FOUND.tag(), "EF001_IMAGE_NOT_FOUND");
 /// ```
 #[macro_export]
 macro_rules! codes {
@@ -210,6 +211,7 @@ pub fn catalog() -> Vec<Code> {
     all.extend_from_slice(crate::fs::xfs::code::CODES);
     all.extend_from_slice(crate::fs::fat::code::CODES);
     all.extend_from_slice(crate::fs::exfat::code::CODES);
+    all.extend_from_slice(crate::fs::iso9660::code::CODES);
     all.extend_from_slice(crate::fs::folder::code::CODES);
     all.extend_from_slice(crate::fs::code::CODES);
     all.extend_from_slice(crate::extract::code::CODES);
@@ -221,15 +223,15 @@ pub fn catalog() -> Vec<Code> {
 
 /// The code with this number or `EF###_NAME` tag, if any.
 pub fn lookup(what: &str) -> Option<Code> {
-    let w = what.trim();
-    let num: Option<u16> = w
-        .strip_prefix("EF")
-        .or_else(|| w.strip_prefix("ef"))
-        .map(|rest| rest.split('_').next().unwrap_or(rest))
-        .unwrap_or(w)
-        .parse()
-        .ok();
-    catalog().into_iter().find(|c| Some(c.id) == num || c.name.eq_ignore_ascii_case(w))
+    let query = what.trim().to_ascii_uppercase();
+    let raw = query.strip_prefix("EF").unwrap_or(&query);
+    let digits = raw.split_once('_').map_or(raw, |(number, _)| number);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        let id = digits.parse::<u16>().ok()?;
+        // Never translate a mismatched tag as if only the number was supplied.
+        return catalog().into_iter().find(|c| c.id == id && (raw == digits || c.tag() == query));
+    }
+    catalog().into_iter().find(|c| c.name == query)
 }
 
 /// A Markdown table of every code, for `docs/codes.md`.
@@ -284,6 +286,29 @@ mod tests {
         absorb(list);
         assert_eq!(recorded().len(), 2);
         drain();
+    }
+
+    #[test]
+    fn diagnostic_roundtrip_for_every_code() {
+        for c in catalog() {
+            for q in [
+                c.id.to_string(),
+                format!("EF{:03}", c.id),
+                c.name.to_ascii_lowercase(),
+                c.tag(),
+                format!("  {} ", c.tag().to_ascii_lowercase()),
+            ] {
+                assert_eq!(lookup(&q), Some(c), "{q}");
+            }
+            assert_eq!(lookup(&format!("{}_WRONG_NAME", c.tag())), None, "{c}");
+        }
+    }
+
+    #[test]
+    fn diagnostic_rejects_malformed_numbers_and_inconsistent_tags() {
+        for q in ["", "+1", "EF+1", "EFEF001", "EF001_", "EF001_other", "EF001!", "001oops", "EF9999999999999"] {
+            assert_eq!(lookup(q), None, "{q}");
+        }
     }
 
     #[test]

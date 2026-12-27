@@ -297,7 +297,7 @@ pub fn decode_reparse(data: &[u8]) -> Option<String> {
         _ => return Some(format!("reparse tag {tag:#010x}")),
     };
     let slice = body.get(sub_off..sub_off + sub_len)?;
-    let units: Vec<u16> = slice.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = slice.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
     let s = String::from_utf16_lossy(&units);
     Some(s.strip_prefix("\\??\\").unwrap_or(&s).to_string())
 }

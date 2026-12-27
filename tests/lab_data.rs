@@ -1,18 +1,15 @@
-//! Tests over the lab evidence under `D:\evidence`. Each one is skipped silently when
-//! its file is missing, so the suite is green on any machine and complete on the lab box.
+//! Explicit fixture tests. Set EVIDENCEFS_LAB and run cargo test --test lab_data -- --ignored.
+//! A requested test fails when its fixture is missing.
 
 use std::path::Path;
-
 use evidencefs::{Evidence, EvidenceKind, FsKind, OpenOptions, WalkOptions, WalkStep};
 
-fn lab(rel: &str) -> Option<std::path::PathBuf> {
-    let p = Path::new(r"D:\evidence").join(rel);
-    if p.exists() {
-        Some(p)
-    } else {
-        eprintln!("skipped: {} is not on this machine", p.display());
-        None
-    }
+fn lab(rel: &str) -> std::path::PathBuf {
+    let dir = std::env::var_os("EVIDENCEFS_LAB").map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(r"D:\evidence").to_owned());
+    let p = dir.join(rel.replace('\\',"/"));
+    assert!(p.exists(), "missing evidencefs lab fixture at {}", p.display());
+    p
 }
 
 /// The disk of the lab's Windows server.
@@ -24,9 +21,10 @@ fn quiet() {
 }
 
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn carvelab_vhd_mounts_and_walks() {
     quiet();
-    let Some(p) = lab(r"mixed-intake\carvelab.vhd") else { return };
+    let p = lab(r"mixed-intake\carvelab.vhd");
     let ev = Evidence::open(&p, &OpenOptions::default()).expect("opens");
     eprintln!("{}", ev.describe());
     assert!(matches!(ev.kind, EvidenceKind::Image(evidencefs::ImageKind::Vhd)));
@@ -83,9 +81,10 @@ fn carvelab_vhd_mounts_and_walks() {
 }
 
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn real_ext4_image_lists_etc_and_reads_hostname() {
     quiet();
-    let Some(p) = lab(r"mixed-intake\real_ext4.img") else { return };
+    let p = lab(r"mixed-intake\real_ext4.img");
     let ev = Evidence::open(&p, &OpenOptions::default()).expect("opens");
     eprintln!("{}", ev.describe());
     assert!(!ev.mounts.is_empty(), "{}", ev.describe());
@@ -115,9 +114,10 @@ fn real_ext4_image_lists_etc_and_reads_hostname() {
 }
 
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn lnx01_tgz_unpacks_as_a_linux_root() {
     quiet();
-    let Some(p) = lab(r"mixed-intake\lnx01.tgz") else { return };
+    let p = lab(r"mixed-intake\lnx01.tgz");
     let ev = Evidence::open(&p, &OpenOptions::default()).expect("opens");
     eprintln!("{}", ev.describe());
     assert!(matches!(ev.kind, EvidenceKind::Archive(_)));
@@ -132,9 +132,10 @@ fn lnx01_tgz_unpacks_as_a_linux_root() {
 }
 
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn phase_a_zip_is_read_in_place() {
     quiet();
-    let Some(p) = lab(r"mixed-intake\phaseA.zip") else { return };
+    let p = lab(r"mixed-intake\phaseA.zip");
     let ev = Evidence::open(&p, &OpenOptions::default()).expect("opens");
     eprintln!("{}", ev.describe());
     assert_eq!(ev.mounts[0].label, "zip");
@@ -151,9 +152,10 @@ fn phase_a_zip_is_read_in_place() {
 }
 
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn triage_folder_finds_windows_root_and_hives() {
     quiet();
-    let Some(p) = lab(r"lab-case\dev-srv01-triage") else { return };
+    let p = lab(r"lab-case\dev-srv01-triage");
     let ev = Evidence::open(&p, &OpenOptions::default()).expect("opens");
     eprintln!("{}", ev.describe());
     assert_eq!(ev.kind, EvidenceKind::Folder);
@@ -167,29 +169,11 @@ fn triage_folder_finds_windows_root_and_hives() {
     assert!(names.iter().filter(|n| n.ends_with("/NTUSER.DAT")).count() >= 3);
 }
 
-/// Unpacks a gzipped fixture of a sibling repo into the scratch folder, once.
-fn gunzip_to(src: &Path, name: &str) -> Option<std::path::PathBuf> {
-    if !src.exists() {
-        eprintln!("skipped: {} is not on this machine", src.display());
-        return None;
-    }
-    let dir = std::env::temp_dir().join("evidencefs_lab");
-    std::fs::create_dir_all(&dir).ok()?;
-    let out = dir.join(name);
-    if !out.exists() {
-        let f = std::fs::File::open(src).ok()?;
-        let mut gz = flate2::read::GzDecoder::new(f);
-        let mut data = Vec::new();
-        std::io::Read::read_to_end(&mut gz, &mut data).ok()?;
-        std::fs::write(&out, data).ok()?;
-    }
-    Some(out)
-}
-
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn carvelab_vhd_lists_deleted_files_and_reads_them_back() {
     quiet();
-    let Some(p) = lab(r"mixed-intake\carvelab.vhd") else { return };
+    let p = lab(r"mixed-intake\carvelab.vhd");
     let ev = Evidence::open(&p, &OpenOptions::default()).expect("opens");
     let live = &ev.mounts[0];
     assert_eq!(live.kind(), FsKind::Ntfs);
@@ -227,9 +211,10 @@ fn carvelab_vhd_lists_deleted_files_and_reads_them_back() {
 }
 
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn carvelab_vhd_carves_known_structures() {
     quiet();
-    let Some(p) = lab(r"mixed-intake\carvelab.vhd") else { return };
+    let p = lab(r"mixed-intake\carvelab.vhd");
     let ev = Evidence::open(&p, &OpenOptions::default()).expect("opens");
     let opts = evidencefs::CarveOptions::default();
     let (items, stats) = ev.carve(&opts, None, None).expect("carves");
@@ -254,38 +239,56 @@ fn carvelab_vhd_carves_known_structures() {
 }
 
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn rangeforge_mft_files_list_deleted_records() {
     quiet();
     for host in ["dev-srv01", "ptr-dc01", "ptr-srv01"] {
-        let Some(p) = lab(&format!(r"rangeforge-20261103\{host}-ntfs\$MFT")) else { continue };
-        let total = std::fs::metadata(&p).unwrap().len();
-        let f = std::fs::File::open(&p).unwrap();
-        let t0 = std::time::Instant::now();
-        let scan = evidencefs::fs::mft::scan(std::io::BufReader::with_capacity(8 << 20, f), 1024, total, None);
-        let recoverable = scan.deleted.iter().filter(|d| d.recoverable(false)).count();
-        let complete = scan.deleted.iter().filter(|d| d.path_complete).count();
-        eprintln!("{host}: {} records, {} in use, {} deleted ({complete} with a full path, {recoverable} resident) in {:.1?}", scan.records, scan.in_use, scan.deleted.len(), t0.elapsed());
-        for d in scan.deleted.iter().filter(|d| d.path_complete).take(8) {
-            eprintln!("  {} {} {} bytes", d.record.number, d.path, d.size());
-        }
-        assert_eq!(scan.records, total / 1024);
-        assert!(scan.in_use > 1000);
-        assert!(!scan.deleted.is_empty());
-        assert!(complete > 0, "some deleted files still hang from live directories");
-        // Resident content of a deleted file comes straight out of the $MFT.
-        if let Some(d) = scan.deleted.iter().find(|d| d.recoverable(false) && d.size() > 0) {
-            let data = d.record.main_data().unwrap();
-            let mut out = Vec::new();
-            let n = evidencefs::fs::mft::stream_data(data, 4096, &mut |_, _| unreachable!("resident"), &mut out, None).unwrap();
-            assert_eq!(n, d.size());
-        }
+        let p = lab(&format!(r"rangeforge-20261103\{host}-ntfs\$MFT"));
+        check_mft(&p, host);
+    }
+}
+
+fn check_mft(p: &Path, host: &str) {
+    let total = std::fs::metadata(p).unwrap().len();
+    let f = std::fs::File::open(p).unwrap();
+    let t0 = std::time::Instant::now();
+    let scan = evidencefs::fs::mft::scan(std::io::BufReader::with_capacity(8 << 20, f), 1024, total, None);
+    let recoverable = scan.deleted.iter().filter(|d| d.recoverable(false)).count();
+    let complete = scan.deleted.iter().filter(|d| d.path_complete).count();
+    eprintln!("{host}: {} records, {} in use, {} deleted ({complete} with a full path, {recoverable} resident) in {:.1?}", scan.records, scan.in_use, scan.deleted.len(), t0.elapsed());
+    for d in scan.deleted.iter().filter(|d| d.path_complete).take(8) {
+        eprintln!("  {} {} {} bytes", d.record.number, d.path, d.size());
+    }
+    assert_eq!(scan.records, total / 1024);
+    assert!(scan.in_use > 1000);
+    assert!(!scan.deleted.is_empty());
+    assert!(complete > 0, "some deleted files still hang from live directories");
+    // Resident content of a deleted file comes straight out of the $MFT.
+    if let Some(d) = scan.deleted.iter().find(|d| d.recoverable(false) && d.size() > 0) {
+        let data = d.record.main_data().unwrap();
+        let mut out = Vec::new();
+        let n = evidencefs::fs::mft::stream_data(data, 4096, &mut |_, _| unreachable!("resident"), &mut out, None).unwrap();
+        assert_eq!(n, d.size());
     }
 }
 
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB with a DEV-SRV01 MFT"]
+fn single_server_mft_with_deleted_entries() {
+    quiet();
+    check_mft(&lab(r"rangeforge-20261103\dev-srv01-ntfs\$MFT"), "dev-srv01");
+}
+
+#[test]
+#[ignore = "requires EVIDENCEFS_EXT4_FIXTURE or sibling faramir checkout"]
 fn faramir_ext4_fixture_gives_back_deleted_files_and_previous_versions() {
     quiet();
-    let Some(img) = gunzip_to(Path::new(r"D:\c00pr\tools\faramir\tests\fixtures\linux_disk\gpt_ext4.img.gz"), "gpt_ext4.img") else { return };
+    let src = std::env::var_os("EVIDENCEFS_EXT4_FIXTURE").map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../faramir/tests/fixtures/linux_disk/gpt_ext4.img.gz"));
+    let tmp = tempfile::tempdir().unwrap();
+    let img = tmp.path().join("gpt_ext4.img");
+    let mut gz = flate2::read::GzDecoder::new(std::fs::File::open(src).unwrap());
+    std::io::copy(&mut gz, &mut std::fs::File::create(&img).unwrap()).unwrap();
     let ev = Evidence::open(&img, &OpenOptions::default()).expect("opens");
     eprintln!("{}", ev.describe());
     let m = ev.mounts.iter().find(|m| m.kind() == FsKind::Ext).expect("an ext4 mount");
@@ -316,9 +319,10 @@ fn faramir_ext4_fixture_gives_back_deleted_files_and_previous_versions() {
 }
 
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn real_ext4_image_recovery_is_deterministic() {
     quiet();
-    let Some(p) = lab(r"mixed-intake\real_ext4.img") else { return };
+    let p = lab(r"mixed-intake\real_ext4.img");
     let ev = Evidence::open(&p, &OpenOptions::default()).expect("opens");
     let m = ev.mounts.iter().find(|m| m.kind() == FsKind::Ext).expect("ext4");
     let a = m.fs.deleted(None).expect("recovery runs");
@@ -336,9 +340,10 @@ fn real_ext4_image_recovery_is_deterministic() {
 }
 
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn memory_dump_carves_hives_and_event_chunks() {
     quiet();
-    let Some(p) = lab(r"mixed-intake\WS99-memory.dmp") else { return };
+    let p = lab(r"mixed-intake\WS99-memory.dmp");
     let ev = Evidence::open(&p, &OpenOptions::default()).expect("opens");
     assert_eq!(ev.kind, EvidenceKind::File);
     let opts = evidencefs::CarveOptions { kinds: vec![evidencefs::CarveKind::Hive, evidencefs::CarveKind::Evtx, evidencefs::CarveKind::Prefetch], ..Default::default() };
@@ -380,7 +385,7 @@ fn files_under(dir: &Path) -> Vec<String> {
 /// written to disk on its own, so an antivirus never sees the evidence's files.
 fn compressed_tar_leaves_one_file(rel: &str, expect_hostname: Option<&str>) {
     quiet();
-    let Some(p) = lab(rel) else { return };
+    let p = lab(rel);
     let tag: String = rel.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
     let temp_base = std::env::temp_dir().join(format!("evidencefs-lab-onefile-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp_base);
@@ -425,24 +430,29 @@ fn compressed_tar_leaves_one_file(rel: &str, expect_hostname: Option<&str>) {
 }
 
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn lnx01_tgz_is_read_through_one_decompressed_file() {
-    compressed_tar_leaves_one_file(r"mixed-intake\lnx01.tgz", Some("leo-lnx01"));
+    let host = std::env::var("EVIDENCEFS_LNX01_HOST").unwrap_or_else(|_| "leo-lnx01".into());
+    compressed_tar_leaves_one_file(r"mixed-intake\lnx01.tgz", Some(&host));
 }
 
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn uac_tarball_is_read_through_one_decompressed_file() {
     compressed_tar_leaves_one_file(r"mixed-intake\uac-leo-lnx01-linux-20261028203103.tar.gz", None);
 }
 
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn rangeforge_linux_triage_is_read_through_one_decompressed_file() {
     compressed_tar_leaves_one_file(r"rangeforge-20261110\LEO-LNX01-triage.tgz", None);
 }
 
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn rangeforge_vmdk_mounts_the_efi_system_partition() {
     quiet();
-    let Some(p) = lab(LAB_SERVER_DISK) else { return };
+    let p = lab(LAB_SERVER_DISK);
     let opts = OpenOptions { snapshots: false, ..OpenOptions::default() };
     let ev = Evidence::open(&p, &opts).expect("opens");
     eprintln!("{}", ev.describe());
@@ -466,9 +476,22 @@ fn rangeforge_vmdk_mounts_the_efi_system_partition() {
 /// the journal starts at the part of it that is on the disk, and a scheduled task that
 /// was registered and removed in the lab is there with both times.
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn lab_server_change_journal_names_what_was_created_and_deleted() {
+    check_server_journal(true);
+}
+
+// An independently acquired server may not contain the November task.
+// Keep the original assertion for that capture and check real file lifetimes here.
+#[test]
+#[ignore = "requires EVIDENCEFS_LAB with a DEV-SRV01 disk"]
+fn server_journal_repeats_and_links_file_lifetimes() {
+    check_server_journal(false);
+}
+
+fn check_server_journal(require_task: bool) {
     quiet();
-    let Some(p) = lab(LAB_SERVER_DISK) else { return };
+    let p = lab(LAB_SERVER_DISK);
     let opts = OpenOptions { snapshots: false, ..OpenOptions::default() };
     let ev = Evidence::open(&p, &opts).expect("opens");
     let win = ev.mounts.iter().find(|m| m.fs.kind() == FsKind::Ntfs && m.fs.exists("/Windows/System32")).expect("the Windows volume");
@@ -488,17 +511,33 @@ fn lab_server_change_journal_names_what_was_created_and_deleted() {
     assert!(changes.iter().all(|c| !c.name.is_empty() && c.time.is_some() && c.path.ends_with(&c.name)));
     assert!(changes.iter().filter(|c| !c.path_complete).all(|c| c.path.starts_with("/$OrphanFiles/")));
     assert_eq!(changes.iter().filter(|c| !c.path_complete).count() as u64, stats.orphans);
-    // a task the lab registered and removed 15 seconds later
-    let tasks: Vec<&evidencefs::Change> = changes.iter().filter(|c| c.path.starts_with("/Windows/System32/Tasks/") && !c.path["/Windows/System32/Tasks/".len()..].contains('/')).collect();
-    for c in &tasks {
-        eprintln!("  {} {} {}", c.time.unwrap().to_human(), c.reasons(), c.path);
+    if require_task {
+        // a task the lab registered and removed 15 seconds later
+        let tasks: Vec<&evidencefs::Change> = changes.iter().filter(|c| c.path.starts_with("/Windows/System32/Tasks/") && !c.path["/Windows/System32/Tasks/".len()..].contains('/')).collect();
+        for c in &tasks {
+            eprintln!("  {} {} {}", c.time.unwrap().to_human(), c.reasons(), c.path);
+        }
+        let born = tasks.iter().find(|c| c.created()).expect("a task registered while the journal ran");
+        assert!(born.path_complete && !born.is_dir);
+        let gone = tasks.iter().find(|c| c.deleted()).expect("a task removed while the journal ran");
+        let made = tasks.iter().find(|c| c.created() && c.id == gone.id && c.sequence == gone.sequence).expect("its creation is in the journal too");
+        assert!(made.time < gone.time);
+        assert!(!win.fs.exists(&gone.path), "it is not on the volume any more");
+    } else {
+        let mut created = std::collections::HashMap::new();
+        let mut lifetimes = 0usize;
+        for change in changes.iter().filter(|c| !c.is_dir && c.path_complete) {
+            let key = (change.id, change.sequence);
+            if change.created() {
+                created.entry(key).or_insert(change.time);
+            }
+            if change.deleted() && created.remove(&key).is_some_and(|time| time < change.time) {
+                lifetimes += 1;
+            }
+        }
+        assert!(lifetimes > 0, "expected create and delete records for the same NTFS file reference");
+        eprintln!("{lifetimes} complete file lifetimes");
     }
-    let born = tasks.iter().find(|c| c.created()).expect("a task registered while the journal ran");
-    assert!(born.path_complete && !born.is_dir);
-    let gone = tasks.iter().find(|c| c.deleted()).expect("a task removed while the journal ran");
-    let made = tasks.iter().find(|c| c.created() && c.id == gone.id && c.sequence == gone.sequence).expect("its creation is in the journal too");
-    assert!(made.time < gone.time);
-    assert!(!win.fs.exists(&gone.path), "it is not on the volume any more");
     // the same twice
     let mut again = Vec::new();
     let stats2 = win.fs.changes(&mut |c| again.push(c), None).unwrap();
@@ -509,9 +548,10 @@ fn lab_server_change_journal_names_what_was_created_and_deleted() {
 /// The slack of a directory index on a real volume: names the directory no longer lists,
 /// none of them one it does, and the same answer twice.
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn lab_server_index_slack_holds_only_names_that_are_gone() {
     quiet();
-    let Some(p) = lab(LAB_SERVER_DISK) else { return };
+    let p = lab(LAB_SERVER_DISK);
     let opts = OpenOptions { snapshots: false, ..OpenOptions::default() };
     let ev = Evidence::open(&p, &opts).expect("opens");
     let win = ev.mounts.iter().find(|m| m.fs.kind() == FsKind::Ntfs && m.fs.exists("/Windows/System32")).expect("the Windows volume");
@@ -537,9 +577,11 @@ fn lab_server_index_slack_holds_only_names_that_are_gone() {
 /// A volume with no change journal gives no change and no error; a file system with no
 /// journal says so.
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn a_volume_without_a_journal_gives_no_change() {
     quiet();
-    if let Some(p) = lab(r"mixed-intake\carvelab.vhd") {
+    {
+        let p = lab(r"mixed-intake\carvelab.vhd");
         let ev = Evidence::open(&p, &OpenOptions::default()).expect("opens");
         let live = &ev.mounts[0];
         let mut n = 0u64;
@@ -548,6 +590,11 @@ fn a_volume_without_a_journal_gives_no_change() {
         assert_eq!(stats.records, n);
         assert!(live.fs.dir_slack("/").is_ok());
     }
+}
+
+#[test]
+fn a_folder_has_no_change_journal() {
+    quiet();
     let dir = std::env::temp_dir().join(format!("efs-nojournal-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.txt"), b"x").unwrap();
@@ -563,10 +610,11 @@ fn a_volume_without_a_journal_gives_no_change() {
 /// file of the manifest hashes the same, the fragmented one included, and the deleted
 /// secret.txt is read back.
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn exfat_card_image_matches_its_manifest() {
     use sha2::{Digest, Sha256};
     quiet();
-    let Some(p) = lab(r"rangeforge-20261111\exfat\card.img") else { return };
+    let p = lab(r"rangeforge-20261111\exfat\card.img");
     let dir = p.parent().unwrap().to_path_buf();
     let ev = Evidence::open(&p, &OpenOptions::default()).expect("opens");
     eprintln!("{}", ev.describe());
@@ -600,10 +648,11 @@ fn exfat_card_image_matches_its_manifest() {
 /// The same driver on an 8 MB card filled, thinned out and written again: scattered.bin
 /// cannot be contiguous, so its clusters are a FAT chain across the holes.
 #[test]
+#[ignore = "requires EVIDENCEFS_LAB or the Windows fixture collection"]
 fn exfat_fragmented_file_follows_its_fat_chain() {
     use sha2::{Digest, Sha256};
     quiet();
-    let Some(p) = lab(r"rangeforge-20261111\exfat\frag.img") else { return };
+    let p = lab(r"rangeforge-20261111\exfat\frag.img");
     let dir = p.parent().unwrap().to_path_buf();
     let ev = Evidence::open(&p, &OpenOptions::default()).expect("opens");
     let m = ev.mounts.iter().find(|m| m.fs.kind() == FsKind::ExFat).expect("exFAT");
@@ -627,4 +676,25 @@ fn exfat_fragmented_file_follows_its_fat_chain() {
     assert_eq!(gone.len(), 9, "{gone:?}");
     assert!(!gone.iter().any(|g| g.path.ends_with("/fill01.bin")), "its slot holds scattered.bin now");
     assert!(gone.iter().filter(|g| !g.recoverable).count() >= 8, "most were overwritten by the scattered file");
+}
+
+#[test]
+#[ignore = "requires EVIDENCEFS_LAB with service and interactive profiles"]
+fn server_triage_matches_user_and_service_profiles_separately() {
+    quiet();
+    let p = lab(r"lab-case\dev-srv01-triage");
+    let ev = Evidence::open(&p, &OpenOptions::default()).expect("opens");
+    assert_eq!(ev.kind, EvidenceKind::Folder);
+    assert_eq!(ev.mounts[0].roots.windows, vec!["/"]);
+    assert_eq!(ev.hostname().as_deref(), Some("dev-srv01"));
+    for (pattern, min) in [("**/config/SYSTEM", 1), ("Amcache.hve", 1), ("Users/*/NTUSER.DAT", 2),
+                           ("Windows/ServiceProfiles/*/NTUSER.DAT", 2)] {
+        let found = ev.find(&[pattern], &WalkOptions::default()).unwrap();
+        assert!(found.len() >= min, "{pattern}: {}", found.len());
+        for f in found {
+            let content = ev.mounts[f.mount].fs.read(&f.entry.path, None, 64 << 20).unwrap();
+            assert!(content.starts_with(b"regf"), "{}", f.entry.path);
+            assert_eq!(content.len() as u64, f.entry.size);
+        }
+    }
 }

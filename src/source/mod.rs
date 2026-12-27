@@ -255,7 +255,7 @@ fn lower_name(path: &Path) -> Option<String> {
 pub fn is_image_file(path: &Path) -> bool {
     let Some(filename) = lower_name(path) else { return false };
     let Some((_, ext)) = filename.rsplit_once('.') else { return false };
-    matches!(ext, "e01" | "ex01" | "l01" | "lx01" | "vmdk" | "vhd" | "vhdx" | "dd" | "raw" | "img" | "bin" | "aff4" | "qcow2" | "qcow" | "vdi")
+    matches!(ext, "e01" | "ex01" | "l01" | "lx01" | "vmdk" | "vhd" | "vhdx" | "dd" | "raw" | "img" | "bin" | "iso" | "aff4" | "qcow2" | "qcow" | "vdi")
         || is_ewf_segment_ext(ext)
         || (ext.len() == 3 && ext.bytes().all(|b| b.is_ascii_digit()))
         || is_ewf_letter_segment(path)
@@ -300,7 +300,7 @@ pub fn is_primary_image_segment(path: &Path) -> bool {
     if filename.ends_with(".qcow2") || filename.ends_with(".qcow") {
         return true;
     }
-    if filename.ends_with(".dd") || filename.ends_with(".raw") || filename.ends_with(".img") || filename.ends_with(".bin") || filename.ends_with(".001") {
+    if filename.ends_with(".dd") || filename.ends_with(".raw") || filename.ends_with(".img") || filename.ends_with(".bin") || filename.ends_with(".iso") || filename.ends_with(".001") {
         return true;
     }
     false
@@ -416,7 +416,7 @@ pub fn kind_by_extension(path: &Path) -> Option<ImageKind> {
         "vhdx" => ImageKind::Vhdx,
         "vmdk" => ImageKind::Vmdk,
         "qcow2" | "qcow" => ImageKind::Qcow2,
-        "dd" | "raw" | "img" | "bin" => ImageKind::Raw,
+        "dd" | "raw" | "img" | "bin" | "iso" => ImageKind::Raw,
         "001" => ImageKind::SplitRaw,
         _ => return None,
     })

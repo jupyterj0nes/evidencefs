@@ -237,7 +237,7 @@ impl VmdkReader {
         file.seek(SeekFrom::Start(gd_byte_offset)).map_err(|e| Error::recorded(code::VMDK_GD_DOES_NOT_FIT, format!("{shown}: {e}")))?;
         let mut gd_buf = vec![0u8; num_gd_entries * 4];
         file.read_exact(&mut gd_buf).map_err(|e| Error::recorded(code::VMDK_GD_DOES_NOT_FIT, format!("{shown}: {e}")))?;
-        let grain_directory: Vec<u32> = gd_buf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let grain_directory: Vec<u32> = gd_buf.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let size_bytes = header.capacity * SECTOR_SIZE;
         Ok(Extent { data: ExtentData::Sparse { file, header, grain_directory, grain_table_cache: HashMap::new(), grain_data_cache: HashMap::new() }, size_bytes, path: path.to_path_buf() })
     }
@@ -400,7 +400,7 @@ impl VmdkReader {
         file.seek(SeekFrom::Start(gd_entry as u64 * SECTOR_SIZE))?;
         let mut raw = vec![0u8; num_entries * 4];
         file.read_exact(&mut raw)?;
-        let gt: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let gt: Vec<u32> = raw.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         cache.insert(gd_entry, gt.clone());
         Ok(gt)
     }

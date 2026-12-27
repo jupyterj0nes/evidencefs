@@ -21,7 +21,13 @@ pub mod code {
         EXTRACT_STREAM = 657, "an alternate data stream was written as its own file, named `<file>__<stream>`";
         EXTRACT_LINK_SKIPPED = 658, "a symbolic link or reparse point was not copied; its target is noted";
         EXTRACT_LONG_PATH = 659, "a destination path is longer than 240 characters; the Windows long-path prefix was used";
-        EXTRACT_EXISTS = 660, "the destination file already exists and overwrite was not asked; it was left as it was";
+        EXTRACT_EXISTS = 660, "an existing copy was verified against the source and kept";
+        EXTRACT_DIFFERENT = 661, "the destination differs from the evidence and was left untouched. Choose another directory or explicitly replace it";
+        EXTRACT_INCOMPLETE = 662, "the number of bytes read or written differs from the expected size. The previous output was preserved";
+        EXTRACT_CONFLICT = 663, "several entries would share an output path. Extract them separately";
+        EXTRACT_COMMIT = 664, "the completed copy could not be published. Check permissions, file locks and free space";
+        EXTRACT_PARTIAL = 665, "the directory walk was incomplete due to a read error or a configured limit";
+        EXTRACT_TARGET = 666, "the destination is not a regular file or is read-only. Choose a different path";
     }
 }
 
@@ -54,7 +60,12 @@ pub fn long_path(p: &Path) -> PathBuf {
         if s.len() > 240 && !s.starts_with("\\\\?\\") {
             if let Ok(abs) = std::path::absolute(p) {
                 diag::info(code::EXTRACT_LONG_PATH, abs.display().to_string());
-                return PathBuf::from(format!("\\\\?\\{}", abs.display()));
+                let path = abs.to_string_lossy();
+                return if let Some(share) = path.strip_prefix(r"\\") {
+                    PathBuf::from(format!(r"\\?\UNC\{share}"))
+                } else {
+                    PathBuf::from(format!(r"\\?\{path}"))
+                };
             }
         }
     }
@@ -111,38 +122,104 @@ pub fn extract_file(fs: &dyn FileSystem, path: &str, stream: Option<&str>, dest:
     if meta.kind != EntryKind::File {
         return Err(Error::new(crate::fs::code::FS_NOT_A_FILE, path.to_string()));
     }
-    if dest.exists() && !overwrite {
-        diag::info(code::EXTRACT_EXISTS, dest.display().to_string());
-        return Err(Error::new(code::EXTRACT_EXISTS, dest.display().to_string()));
+    let expected = match stream {
+        None => meta.size,
+        Some(name) => meta.streams.iter().find(|s| s.name == name)
+            .or_else(|| meta.streams.iter().find(|s| s.name.eq_ignore_ascii_case(name)))
+            .ok_or_else(|| Error::recorded(crate::fs::code::FS_NOT_FOUND, format!("{path}:{name}")))?.size,
+    };
+    let n = checked_copy(dest, expected, overwrite, Some(&meta.times), |w| fs.copy_to(path, stream, w, progress))?;
+    if let Some(s) = stream {
+        diag::info(code::EXTRACT_STREAM, format!("{path}:{s} -> {}", dest.display()));
     }
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(long_path(parent)).map_err(|e| Error::recorded(code::EXTRACT_DEST_CREATE, format!("{}: {e}", parent.display())))?;
+    Ok(n)
+}
+
+/// Publish one complete copy. With overwrite off, EF660 is returned only when
+/// the existing bytes match the source. A conflicting file is always an error.
+pub fn checked_copy(
+    dest: &Path,
+    expected: u64,
+    overwrite: bool,
+    times: Option<&Timestamps>,
+    copy: impl FnOnce(&mut dyn std::io::Write) -> Result<u64>,
+) -> Result<u64> {
+    use sha2::{Digest, Sha256};
+    use std::io::{self, Write};
+    let path = long_path(dest);
+    let fail = |e: io::Error| Error::recorded(code::EXTRACT_WRITE, format!("{}: {e}", dest.display()));
+    let differs = || Error::recorded(code::EXTRACT_DIFFERENT, dest.display().to_string());
+    let short = |n: u64| Error::recorded(code::EXTRACT_INCOMPLETE, format!("{}: expected {expected} bytes, got {n}", dest.display()));
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.is_file() || (overwrite && meta.permissions().readonly()) => {
+            return Err(Error::recorded(code::EXTRACT_TARGET, dest.display().to_string()));
+        }
+        Ok(meta) if !overwrite => {
+            if meta.len() != expected { return Err(differs()); }
+            let mut source = Sha256::new();
+            let n = copy(&mut source)?;
+            if n != expected { return Err(short(n)); }
+            let mut current = Sha256::new();
+            let read = io::copy(&mut File::open(&path).map_err(fail)?, &mut current).map_err(fail)?;
+            if read != expected || source.finalize() != current.finalize() { return Err(differs()); }
+            diag::info(code::EXTRACT_EXISTS, dest.display().to_string());
+            return Err(Error::new(code::EXTRACT_EXISTS, dest.display().to_string()));
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(fail(e)),
+        _ => {}
     }
-    let dest_lp = long_path(dest);
-    let mut out = File::create(&dest_lp).map_err(|e| Error::recorded(code::EXTRACT_WRITE, format!("{}: {e}", dest.display())))?;
-    let result = fs.copy_to(path, stream, &mut out, progress);
-    drop(out);
-    match result {
-        Ok(n) => {
-            set_times(&dest_lp, &meta.times);
-            if let Some(s) = stream {
-                diag::info(code::EXTRACT_STREAM, format!("{path}:{s} -> {}", dest.display()));
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| Error::recorded(code::EXTRACT_DEST_CREATE, format!("{}: {e}", dir.display())))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(fail)?;
+    let n = {
+        let mut writer = io::BufWriter::with_capacity(128 << 10, tmp.as_file_mut());
+        let n = copy(&mut writer).inspect_err(|err| {
+            // The streaming callback also reports failures of the destination writer.
+            if err.code != code::EXTRACT_WRITE {
+                diag::warn(code::EXTRACT_READ, format!("{}: {err}", dest.display()));
             }
-            Ok(n)
+        })?;
+        writer.flush().map_err(fail)?;
+        n
+    };
+    if n != expected { return Err(short(n)); }
+    let written = tmp.as_file().metadata().map_err(fail)?.len();
+    if written != expected { return Err(short(written)); }
+    if let Some(t) = times { set_times(tmp.path(), t); }
+    tmp.as_file().sync_all().map_err(fail)?;
+    let result = if overwrite { tmp.persist(&path) } else { tmp.persist_noclobber(&path) };
+    result.map_err(|e| Error::recorded(code::EXTRACT_COMMIT, format!("{}: {}", dest.display(), e.error)))?;
+    Ok(n)
+}
+
+fn stream_path(file: &Path, name: &str) -> PathBuf {
+    file.with_file_name(format!("{}__{}",file.file_name().unwrap_or_default().to_string_lossy(),safe_name(name)))
+}
+
+fn unique_outputs(entries: &[Entry], root: &str, dest: &Path, streams: bool) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut insert = |path: PathBuf| {
+        let key = if cfg!(any(windows, target_os = "macos")) { path.to_string_lossy().to_lowercase() }
+                  else { path.to_string_lossy().into_owned() };
+        if !seen.insert(key) {
+            diag::error(code::EXTRACT_CONFLICT,path.display().to_string());
+            return false;
         }
-        Err(e) => {
-            let _ = std::fs::remove_file(&dest_lp);
-            diag::warn(code::EXTRACT_READ, format!("{path}: {e}"));
-            Err(e)
-        }
+        true
+    };
+    for e in entries.iter().filter(|e| e.is_dir() || e.is_file()) {
+        let (file, _) = host_path_for(dest, root, &e.path);
+        if streams && e.streams.iter().any(|s| !insert(stream_path(&file,&s.name))) { return false; }
+        if !insert(file) { return false; }
     }
+    true
 }
 
 /// Limits of a tree extraction.
 #[derive(Clone, Debug)]
 pub struct ExtractOptions {
     pub walk: WalkOptions,
-    /// Files above this size are skipped (default 4 GB).
+    /// Skip files above this size, including their streams. Apply the same limit to each stream of an eligible file (default 4 GB).
     pub max_bytes: u64,
     /// Also write alternate data streams as `<name>__<stream>`.
     pub streams: bool,
@@ -165,6 +242,8 @@ pub struct ExtractStats {
     pub dirs: usize,
     pub bytes: u64,
     pub streams: usize,
+    /// Identical files and streams already present. No bytes written for these.
+    pub verified: usize,
     pub skipped_large: usize,
     pub skipped_links: usize,
     pub errors: usize,
@@ -197,11 +276,23 @@ pub fn extract_tree(fs: &dyn FileSystem, root: &str, dest: &Path, opts: &Extract
     }
     let root_norm = crate::fs::normalize(root);
     let mut entries: Vec<Entry> = Vec::new();
-    walk(fs, &root_norm, &opts.walk, &mut |e| {
+    let walked = walk(fs, &root_norm, &opts.walk, &mut |e| {
         entries.push(e.clone());
         WalkStep::Continue
     });
-    let total: u64 = entries.iter().filter(|e| e.is_file()).map(|e| e.size).sum();
+    if walked.errors != 0 || walked.truncated {
+        diag::warn(code::EXTRACT_PARTIAL,format!("{} unreadable, truncated={}", walked.errors,walked.truncated));
+        stats.errors += walked.errors + usize::from(walked.truncated);
+    }
+    if !unique_outputs(&entries, &root_norm, dest, opts.streams) {
+        stats.errors += 1;
+        return stats;
+    }
+    let total = entries.iter().filter(|e| e.is_file() && e.size <= opts.max_bytes).fold(0u64, |sum, e| {
+        let sum = sum.saturating_add(e.size);
+        if !opts.streams { return sum; }
+        e.streams.iter().filter(|s| s.size <= opts.max_bytes).fold(sum, |sum, s| sum.saturating_add(s.size))
+    });
     let mut done_bytes = 0u64;
     for e in &entries {
         let (host, changed) = host_path_for(dest, &root_norm, &e.path);
@@ -224,41 +315,37 @@ pub fn extract_tree(fs: &dyn FileSystem, root: &str, dest: &Path, opts: &Extract
             }
             EntryKind::Other => {}
             EntryKind::File => {
-                if e.size > opts.max_bytes {
-                    diag::warn(code::EXTRACT_SKIPPED_LARGE, format!("{}: {} bytes", e.path, e.size));
-                    stats.skipped_large += 1;
-                    continue;
-                }
-                let base = done_bytes;
-                let mut cb = |d: u64, _t: u64| {
-                    if let Some(p) = progress.as_deref_mut() {
-                        p(e, base + d, total);
+                let streams = e.streams.iter().filter(|_| opts.streams).map(|s| (Some(s.name.as_str()), s.size));
+                for (stream, size) in std::iter::once((None, e.size)).chain(streams) {
+                    if size > opts.max_bytes {
+                        let suffix = stream.map(|name| format!(":{name}")).unwrap_or_default();
+                        diag::warn(code::EXTRACT_SKIPPED_LARGE, format!("{}{suffix}: {size} bytes", e.path));
+                        stats.skipped_large += 1;
+                        if stream.is_none() { break; }
+                        continue;
                     }
-                };
-                match extract_file(fs, &e.path, None, &host, opts.overwrite, Some(&mut cb)) {
-                    Ok(n) => {
-                        stats.files += 1;
-                        stats.bytes += n;
-                        done_bytes += e.size;
+                    let stream_host = stream.map(|name| stream_path(&host, name));
+                    let target = stream_host.as_deref().unwrap_or(&host);
+                    let base = done_bytes;
+                    let mut reported = None;
+                    let mut cb = |d: u64, _t: u64| {
+                        reported = Some(d);
+                        if let Some(p) = progress.as_deref_mut() {
+                            p(e, base.saturating_add(d.min(size)), total);
+                        }
+                    };
+                    match extract_file(fs, &e.path, stream, target, opts.overwrite, Some(&mut cb)) {
+                        Ok(n) => {
+                            if stream.is_some() { stats.streams += 1; } else { stats.files += 1; }
+                            stats.bytes = stats.bytes.saturating_add(n);
+                        }
+                        Err(err) if err.code == code::EXTRACT_EXISTS => stats.verified += 1,
+                        Err(_) => stats.errors += 1,
                     }
-                    Err(err) if err.code == code::EXTRACT_EXISTS => {
-                        done_bytes += e.size;
-                    }
-                    Err(_) => {
-                        stats.errors += 1;
-                        done_bytes += e.size;
-                    }
-                }
-                if opts.streams {
-                    for s in &e.streams {
-                        let sdest = host.with_file_name(format!("{}__{}", host.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), safe_name(&s.name)));
-                        match extract_file(fs, &e.path, Some(&s.name), &sdest, opts.overwrite, None) {
-                            Ok(n) => {
-                                stats.streams += 1;
-                                stats.bytes += n;
-                            }
-                            Err(err) if err.code == code::EXTRACT_EXISTS => {}
-                            Err(_) => stats.errors += 1,
+                    done_bytes = done_bytes.saturating_add(size);
+                    if reported != Some(size) {
+                        if let Some(p) = progress.as_deref_mut() {
+                            p(e, done_bytes, total);
                         }
                     }
                 }
@@ -270,7 +357,7 @@ pub fn extract_tree(fs: &dyn FileSystem, root: &str, dest: &Path, opts: &Extract
         let (host, _) = host_path_for(dest, &root_norm, &e.path);
         set_times(&long_path(&host), &e.times);
     }
-    diag::info(code::EXTRACT_DONE, format!("{root_norm} -> {}: {} files, {} dirs, {} streams, {} bytes, {} errors", dest.display(), stats.files, stats.dirs, stats.streams, stats.bytes, stats.errors));
+    diag::info(code::EXTRACT_DONE, format!("{root_norm} -> {}: {} files, {} dirs, {} streams, {} bytes, {} verified, {} over limit, {} errors", dest.display(), stats.files, stats.dirs, stats.streams, stats.bytes, stats.verified, stats.skipped_large, stats.errors));
     stats
 }
 
@@ -278,6 +365,20 @@ pub fn extract_tree(fs: &dyn FileSystem, root: &str, dest: &Path, opts: &Extract
 mod tests {
     use super::*;
     use crate::fs::folder::FolderFs;
+
+    #[test]
+    fn write_failure_does_not_report_damaged_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("copy");
+        diag::drain();
+        let err = checked_copy(&dest, 10, false, None, |_| {
+            Err(Error::recorded(code::EXTRACT_WRITE, "out of space"))
+        }).unwrap_err();
+        assert_eq!(err.code, code::EXTRACT_WRITE);
+        assert!(diag::has(code::EXTRACT_WRITE));
+        assert!(!diag::has(code::EXTRACT_READ));
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn safe_names() {
@@ -357,3 +458,6 @@ mod tests {
         crate::diag::drain();
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;

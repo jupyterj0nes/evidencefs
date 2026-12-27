@@ -178,6 +178,10 @@ Every code evidencefs can record, with what it means and what to do about it. Th
 | `EF506_XFS_NAME_UNDECODABLE` | a file name is not UTF-8; it is shown lossily |
 | `EF507_XFS_LINK_TARGET` | a symbolic link's target could not be read; the entry is listed as a link without a target |
 | `EF508_XFS_LOG_REPLAYED` | the XFS log was not clean and the driver replayed it in memory; the volume was not unmounted cleanly, what you read includes the logged operations |
+| `EF520_ISO_DESCRIPTOR` | the ISO 9660 volume descriptors are missing, inconsistent or truncated |
+| `EF521_ISO_RECORD` | an ISO directory record is malformed, ambiguous or outside the volume |
+| `EF522_ISO_LAYOUT` | unsupported ISO layout. Use a single volume with 2048-byte blocks and contiguous extents |
+| `EF523_ISO_READ` | the optical image could not be read completely |
 | `EF550_FOLDER_NOT_FOUND` | the folder given as evidence does not exist or is not a directory |
 | `EF551_FOLDER_METADATA` | the metadata of an entry in the folder could not be read; permissions, a dangling link, or a path too long for the operating system |
 | `EF552_FOLDER_READ` | a file in the folder could not be opened or read; it is locked by another process or the permissions deny it |
@@ -213,7 +217,13 @@ Every code evidencefs can record, with what it means and what to do about it. Th
 | `EF657_EXTRACT_STREAM` | an alternate data stream was written as its own file, named `<file>__<stream>` |
 | `EF658_EXTRACT_LINK_SKIPPED` | a symbolic link or reparse point was not copied; its target is noted |
 | `EF659_EXTRACT_LONG_PATH` | a destination path is longer than 240 characters; the Windows long-path prefix was used |
-| `EF660_EXTRACT_EXISTS` | the destination file already exists and overwrite was not asked; it was left as it was |
+| `EF660_EXTRACT_EXISTS` | an existing copy was verified against the source and kept |
+| `EF661_EXTRACT_DIFFERENT` | the destination differs from the evidence and was left untouched. Choose another directory or explicitly replace it |
+| `EF662_EXTRACT_INCOMPLETE` | the number of bytes read or written differs from the expected size. The previous output was preserved |
+| `EF663_EXTRACT_CONFLICT` | several entries would share an output path. Extract them separately |
+| `EF664_EXTRACT_COMMIT` | the completed copy could not be published. Check permissions, file locks and free space |
+| `EF665_EXTRACT_PARTIAL` | the directory walk was incomplete due to a read error or a configured limit |
+| `EF666_EXTRACT_TARGET` | the destination is not a regular file or is read-only. Choose a different path |
 | `EF700_TRIAGE_DETECTED` | the evidence is a triage package of a known collector; its layout is used to find the operating system roots |
 | `EF701_TRIAGE_HOSTNAME` | the host name was taken from the package name (collectors put it there) |
 | `EF702_TRIAGE_UNKNOWN` | the evidence is a folder or archive of files whose collector is not recognised; the operating system roots are searched by name |

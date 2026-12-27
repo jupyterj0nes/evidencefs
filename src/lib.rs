@@ -62,14 +62,15 @@ mod tests {
     /// checks it is current.
     #[test]
     fn codes_doc_is_current() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs").join("codes.md");
         let want = crate::diag::codes_markdown();
         if std::env::var_os("EVIDENCEFS_WRITE_DOCS").is_some() {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs").join("codes.md");
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, &want).unwrap();
             return;
         }
-        let have = std::fs::read_to_string(&path).unwrap_or_default().replace("\r\n", "\n");
+        // A cross-built test can run on a host without the source checkout.
+        let have = include_str!("../docs/codes.md").replace("\r\n", "\n");
         assert_eq!(have, want, "docs/codes.md is stale: run EVIDENCEFS_WRITE_DOCS=1 cargo test");
     }
 }

@@ -264,7 +264,7 @@ pub fn parse_record(raw: &[u8], number: u64) -> Option<Record> {
         let name_off = u16le(a, 10) as usize;
         let aflags = u16le(a, 12);
         let name = if name_len > 0 && name_off + name_len * 2 <= a.len() {
-            let units: Vec<u16> = a[name_off..name_off + name_len * 2].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let units: Vec<u16> = a[name_off..name_off + name_len * 2].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             String::from_utf16_lossy(&units)
         } else {
             String::new()
@@ -298,7 +298,7 @@ pub fn parse_record(raw: &[u8], number: u64) -> Option<Record> {
                         if nlen > 255 || 66 + nlen * 2 > v.len() {
                             diag::info(code::MFT_NAME_TOO_LONG, format!("record {number}: {nlen} chars"));
                         } else {
-                            let units: Vec<u16> = v[66..66 + nlen * 2].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                            let units: Vec<u16> = v[66..66 + nlen * 2].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                             let parent_ref = u64le(v, 0);
                             let fn_flags = u32le(v, 56);
                             rec.names.push(FileName {

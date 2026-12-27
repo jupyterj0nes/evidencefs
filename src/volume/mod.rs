@@ -60,6 +60,7 @@ pub enum VolumeKind {
     Luks,
     Fat,
     ExFat,
+    Iso9660,
     ReFs,
     Apfs,
     HfsPlus,
@@ -81,6 +82,7 @@ impl VolumeKind {
             VolumeKind::Luks => "LUKS",
             VolumeKind::Fat => "FAT",
             VolumeKind::ExFat => "exFAT",
+            VolumeKind::Iso9660 => "ISO 9660",
             VolumeKind::ReFs => "ReFS",
             VolumeKind::Apfs => "APFS",
             VolumeKind::HfsPlus => "HFS+",
@@ -90,7 +92,7 @@ impl VolumeKind {
 
     /// File systems this crate walks (LVM is a container of them).
     pub fn is_readable(&self) -> bool {
-        matches!(self, VolumeKind::Ntfs | VolumeKind::Ext | VolumeKind::Xfs | VolumeKind::Lvm | VolumeKind::Fat | VolumeKind::ExFat)
+        matches!(self, VolumeKind::Ntfs | VolumeKind::Ext | VolumeKind::Xfs | VolumeKind::Lvm | VolumeKind::Fat | VolumeKind::ExFat | VolumeKind::Iso9660)
     }
 
     /// Encrypted: listed, never read.
@@ -260,6 +262,9 @@ pub fn sniff(r: &SharedReader, offset: u64) -> VolumeKind {
             return VolumeKind::Fat;
         }
     }
+    if v.bytes_at(16 * 2048, 7).is_some_and(|b| b[0] <= 2 && &b[1..6] == b"CD001" && b[6] == 1) {
+        return VolumeKind::Iso9660;
+    }
     VolumeKind::Unknown
 }
 
@@ -295,7 +300,7 @@ pub fn gpt_type_name(g: &[u8; 16]) -> String {
 }
 
 fn utf16le_name(b: &[u8]) -> Option<String> {
-    let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+    let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
     if units.is_empty() {
         return None;
     }
@@ -358,7 +363,13 @@ pub fn list_volumes(r: &SharedReader) -> Vec<Volume> {
     let label = format!("{}-byte image", image_size);
     let mut out: Vec<Volume> = Vec::new();
     let mbr = r.bytes_at(0, 512);
-    let has_mbr = mbr.as_ref().is_some_and(|m| m[510] == 0x55 && m[511] == 0xAA);
+    // The exFAT volume boot record also ends in 55 AA. Its boot code
+    // occupies the same bytes as the four partition entries on an MBR.
+    let has_mbr = mbr.as_ref().is_some_and(|m| {
+        let exfat_boot = &m[..11] == b"\xeb\x76\x90EXFAT   " && m[11..64].iter().all(|&b| b == 0)
+            && (9..=12).contains(&m[108]) && matches!(m[110], 1 | 2);
+        m[510] == 0x55 && m[511] == 0xAA && !exfat_boot
+    });
     if let (true, Some(mbr)) = (has_mbr, &mbr) {
         let is_gpt = (0..4).any(|i| mbr[446 + i * 16 + 4] == 0xEE);
         if is_gpt {
@@ -604,6 +615,23 @@ pub(crate) mod tests {
         assert!(VolumeKind::Lvm.is_readable() && VolumeKind::Fat.is_readable() && VolumeKind::ExFat.is_readable() && !VolumeKind::Unknown.is_readable());
         assert!(VolumeKind::Luks.is_encrypted() && !VolumeKind::Ntfs.is_encrypted());
         assert_eq!(VolumeKind::Ext.label(), "ext2/3/4");
+    }
+
+    #[test]
+    fn exfat_boot_code_is_not_a_partition_table() {
+        quiet();
+        let mut img = blank(300);
+        img[0..3].copy_from_slice(&[0xeb,0x76,0x90]);
+        img[3..11].copy_from_slice(b"EXFAT   ");
+        img[108] = 9;
+        img[110] = 1;
+        img[446..510].fill(0xf4);
+        img[510..512].copy_from_slice(&[0x55,0xaa]);
+        let volumes = list_volumes(&SharedReader::from_bytes(img));
+        assert_eq!(volumes.len(),1);
+        assert_eq!(volumes[0].kind,VolumeKind::ExFat);
+        assert_eq!(volumes[0].table,Table::Whole);
+        assert!(!crate::diag::has(code::PART_MBR_ENTRY_PAST_END));
     }
 
     #[test]

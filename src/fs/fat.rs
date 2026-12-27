@@ -483,7 +483,7 @@ fn parse(bytes: &[u8], dir: &str, dir_first: u32, fs: &FatFs) -> Parsed {
     let mut out = Parsed::default();
     let mut lfn: Vec<(u8, u8, Vec<u16>)> = Vec::new();
     let mut gone_lfn: Vec<(u8, Vec<u16>)> = Vec::new();
-    for (slot, e) in bytes.chunks_exact(32).enumerate() {
+    for (slot, e) in bytes.as_chunks::<32>().0.iter().enumerate() {
         let first = e[0];
         if first == 0x00 {
             break;
