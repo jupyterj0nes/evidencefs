@@ -155,6 +155,20 @@ fn parse_seqno(text: &str) -> Option<u64> {
     None
 }
 
+/// The UUID of the volume group a physical volume belongs to, read from its LVM2 metadata,
+/// or `None` if the view is not a parseable LVM physical volume. Cheap (label + metadata
+/// only): for grouping the PVs of a case by VG before [`VolumeGroup::assemble`].
+pub fn vg_uuid_of(pv: &SharedReader) -> Option<String> {
+    if label_is_sane(pv).is_err() {
+        return None;
+    }
+    let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lvm2::Lvm2::open(pv.clone())));
+    match opened {
+        Ok(Ok(lvm)) => Some(lvm.vg_id().to_string()),
+        _ => None,
+    }
+}
+
 /// One linear segment of an LV: the run of logical extents and the PV (by name) it sits on.
 #[derive(Debug, Clone)]
 struct Seg {
