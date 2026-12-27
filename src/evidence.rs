@@ -165,6 +165,10 @@ pub struct Evidence {
     /// For a single-file evidence, the entry path inside its mount.
     pub single_file: Option<String>,
     temp: Option<TempDir>,
+    /// Extra disk images opened together with [`Evidence::open_images`] (so their readers
+    /// stay alive for logical volumes whose extents span them). `image` is the first.
+    #[allow(dead_code)]
+    extra_images: Vec<Image>,
 }
 
 impl std::fmt::Debug for Evidence {
@@ -177,7 +181,7 @@ impl Evidence {
     /// Opens anything: an image, a folder, an archive, a file.
     pub fn open(path: &Path, opts: &OpenOptions) -> Result<Self> {
         let meta = std::fs::metadata(path).map_err(|e| Error::recorded(code::EVIDENCE_NOT_FOUND, format!("{}: {e}", path.display())))?;
-        let mut ev = Evidence { path: path.to_path_buf(), kind: EvidenceKind::Folder, image: None, volumes: Vec::new(), mounts: Vec::new(), triage: None, single_file: None, temp: None };
+        let mut ev = Evidence { path: path.to_path_buf(), kind: EvidenceKind::Folder, image: None, volumes: Vec::new(), mounts: Vec::new(), triage: None, single_file: None, temp: None, extra_images: Vec::new() };
         if meta.is_dir() {
             ev.kind = EvidenceKind::Folder;
             let fs = fs::folder::FolderFs::open(path)?;
@@ -219,6 +223,59 @@ impl Evidence {
     fn open_image(&mut self, opts: &OpenOptions) -> Result<()> {
         let image = source::open_image(&self.path)?;
         self.kind = EvidenceKind::Image(image.kind);
+        let mut lvm_pvs: Vec<(source::SharedReader, String, Volume)> = Vec::new();
+        let volumes = self.mount_image_volumes(&image, opts, &mut lvm_pvs);
+        self.mount_lvm_groups(lvm_pvs, opts);
+        self.volumes = volumes;
+        self.image = Some(image);
+        Ok(())
+    }
+
+    /// Opens several disk images as one piece of evidence: every image's simple volumes are
+    /// mounted on their own, and the LVM physical volumes of all of them are assembled by
+    /// volume group, so a logical volume whose extents span several disks is read whole. The
+    /// first image is the evidence's primary image; the rest are kept alive for their readers.
+    pub fn open_images(paths: &[PathBuf], opts: &OpenOptions) -> Result<Self> {
+        let first = paths.first().ok_or_else(|| Error::recorded(code::EVIDENCE_NOT_FOUND, "no images given".to_string()))?;
+        let mut ev = Evidence { path: first.clone(), kind: EvidenceKind::Folder, image: None, volumes: Vec::new(), mounts: Vec::new(), triage: None, single_file: None, temp: None, extra_images: Vec::new() };
+        let mut lvm_pvs: Vec<(source::SharedReader, String, Volume)> = Vec::new();
+        let mut images: Vec<Image> = Vec::new();
+        for (i, path) in paths.iter().enumerate() {
+            let image = match source::open_image(path) {
+                Ok(img) => img,
+                Err(e) => {
+                    diag::warn(code::EVIDENCE_VOLUME_SKIPPED, format!("{}: {e}", path.display()));
+                    continue;
+                }
+            };
+            if i == 0 {
+                ev.kind = EvidenceKind::Image(image.kind);
+            }
+            let volumes = ev.mount_image_volumes(&image, opts, &mut lvm_pvs);
+            if i == 0 {
+                ev.volumes = volumes;
+            }
+            images.push(image);
+        }
+        ev.mount_lvm_groups(lvm_pvs, opts);
+        let mut images = images.into_iter();
+        ev.image = images.next();
+        ev.extra_images = images.collect();
+        if ev.single_file.is_none() {
+            ev.mount_cortex_online(opts);
+            ev.mount_nested_archives(opts);
+            ev.detect_triage();
+            ev.locate_roots(opts.root_search_depth);
+        }
+        if ev.mounts.is_empty() {
+            diag::warn(code::EVIDENCE_NO_MOUNTS, first.display().to_string());
+        }
+        Ok(ev)
+    }
+
+    /// Mounts the simple (non-LVM) volumes of one image and collects its LVM physical volumes
+    /// into `lvm_pvs` for later assembly. Returns the image's volume list.
+    fn mount_image_volumes(&mut self, image: &Image, opts: &OpenOptions, lvm_pvs: &mut Vec<(source::SharedReader, String, Volume)>) -> Vec<Volume> {
         let volumes = volume::list_volumes(&image.reader);
         for v in &volumes {
             let label = v.dir_name();
@@ -266,38 +323,42 @@ impl Evidence {
                         diag::warn(code::EVIDENCE_VOLUME_SKIPPED, format!("{label}: {e}"));
                     }
                 },
-                VolumeKind::Lvm if opts.lvm => match volume::lvm::PhysicalVolume::open(view, &label) {
-                    Ok(pv) => {
-                        for lv in pv.logical_volumes() {
-                            let lv_label = lv.dir_name(v.index);
-                            let reader = pv.reader(lv);
-                            let mounted: Result<Box<dyn FileSystem>> = match lv.kind {
-                                VolumeKind::Ext => fs::ext::ExtFs::open(reader, &lv_label).map(|f| Box::new(f) as Box<dyn FileSystem>),
-                                VolumeKind::Xfs => fs::xfs::XfsFs::open(reader, &lv_label).map(|f| Box::new(f) as Box<dyn FileSystem>),
-                                VolumeKind::Ntfs => fs::ntfs::NtfsFs::open(reader, &lv_label).map(|f| Box::new(f) as Box<dyn FileSystem>),
-                                other => {
-                                    diag::info(volume::code::PART_FS_UNSUPPORTED, format!("{lv_label}: {}", other.label()));
-                                    continue;
-                                }
-                            };
-                            match mounted {
-                                Ok(f) => self.add_mount(&lv_label, f, MountSource::LogicalVolume { volume: v.clone(), lv: lv.clone() }),
-                                Err(e) => {
-                                    diag::warn(code::EVIDENCE_VOLUME_SKIPPED, format!("{lv_label}: {e}"));
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        diag::warn(code::EVIDENCE_VOLUME_SKIPPED, format!("{label}: {e}"));
-                    }
-                },
+                VolumeKind::Lvm if opts.lvm => lvm_pvs.push((view, label, v.clone())),
                 _ => {}
             }
         }
-        self.volumes = volumes;
-        self.image = Some(image);
-        Ok(())
+        volumes
+    }
+
+    /// Assembles the collected LVM physical volumes into their volume groups and mounts each
+    /// logical volume, reading its extents across the disks that hold them.
+    fn mount_lvm_groups(&mut self, lvm_pvs: Vec<(source::SharedReader, String, Volume)>, _opts: &OpenOptions) {
+        if lvm_pvs.is_empty() {
+            return;
+        }
+        let rep = lvm_pvs[0].2.clone();
+        let pvs: Vec<(source::SharedReader, String)> = lvm_pvs.into_iter().map(|(r, l, _)| (r, l)).collect();
+        for vg in volume::lvm::VolumeGroup::assemble(pvs) {
+            for lv in vg.logical_volumes() {
+                let lv_label = lv.dir_name(rep.index);
+                let reader = vg.reader(lv);
+                let mounted: Result<Box<dyn FileSystem>> = match lv.kind {
+                    VolumeKind::Ext => fs::ext::ExtFs::open(reader, &lv_label).map(|f| Box::new(f) as Box<dyn FileSystem>),
+                    VolumeKind::Xfs => fs::xfs::XfsFs::open(reader, &lv_label).map(|f| Box::new(f) as Box<dyn FileSystem>),
+                    VolumeKind::Ntfs => fs::ntfs::NtfsFs::open(reader, &lv_label).map(|f| Box::new(f) as Box<dyn FileSystem>),
+                    other => {
+                        diag::info(volume::code::PART_FS_UNSUPPORTED, format!("{lv_label}: {}", other.label()));
+                        continue;
+                    }
+                };
+                match mounted {
+                    Ok(f) => self.add_mount(&lv_label, f, MountSource::LogicalVolume { volume: rep.clone(), lv: lv.clone() }),
+                    Err(e) => {
+                        diag::warn(code::EVIDENCE_VOLUME_SKIPPED, format!("{lv_label}: {e}"));
+                    }
+                }
+            }
+        }
     }
 
     fn mount_snapshots(&mut self, v: &Volume, view: &source::SharedReader) {

@@ -46,6 +46,7 @@ pub use fs::{Change, ChangeStats, Entry, EntryKind, FileSystem, FsKind, Glob, St
 pub use source::{Image, ImageKind, SharedReader};
 pub use time::{Timestamp, Timestamps};
 pub use triage::{TriageInfo, TriageType};
+pub use volume::lvm::{LogicalVolume, VolumeGroup};
 pub use volume::{Table, Volume, VolumeKind};
 
 /// The crate version, for the tools to print.

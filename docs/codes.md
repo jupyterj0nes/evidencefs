@@ -102,9 +102,12 @@ Every code evidencefs can record, with what it means and what to do about it. Th
 | `EF300_LVM_OPEN` | the LVM2 metadata of the physical volume could not be parsed; the PV is damaged, or it is only one PV of a volume group that spans several disks |
 | `EF301_LVM_NO_LVS` | the volume group has no logical volumes; nothing to read |
 | `EF302_LVM_LV_UNREADABLE` | a logical volume could not be opened through the extent map; its segments are not on this physical volume or use a layout the lvm2 crate does not resolve |
-| `EF303_LVM_LAYOUT_UNSUPPORTED` | a logical volume is striped, mirrored, thin or spans another physical volume; only linear volumes on this PV are read, give the other PVs or dump the LV from a live system |
+| `EF303_LVM_LAYOUT_UNSUPPORTED` | a logical volume segment is striped across several PVs, mirrored or thin; only linear segments (one stripe) are read, dump the LV from a live system for the rest |
 | `EF304_LVM_LISTED` | the logical volumes of the volume group, with their sizes and what they hold |
 | `EF305_LVM_LV_READ` | a read inside a logical volume failed; the extent it maps to is beyond the image or unreadable |
+| `EF306_LVM_VG_ASSEMBLED` | a volume group was assembled from its physical volumes: the VG, how many PVs were found, and how many logical volumes are fully readable |
+| `EF307_LVM_VG_INCOMPLETE` | the volume group lists physical volumes that are not in the evidence; logical volumes whose extents all fall on the present PVs are read, the others name the missing disk and are not read; add the images of the missing PVs |
+| `EF308_LVM_VG_SEQNO_MISMATCH` | the physical volumes of the volume group carry metadata of different sequence numbers; the newest (highest seqno) was taken as the truth and the stale PV is named, it may have been imaged at a different time |
 | `EF350_VSS_NONE` | the NTFS volume has no Volume Shadow Copy structures (no VSS catalog); there are no snapshots to read |
 | `EF351_VSS_CATALOG_DAMAGED` | the volume has a VSS header but its catalog could not be parsed; the snapshots were deleted, the catalog was overwritten, or the volume is truncated |
 | `EF352_VSS_STORE_INFO` | the metadata of one snapshot could not be read; that snapshot is skipped |
