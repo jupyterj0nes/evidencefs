@@ -138,6 +138,19 @@ impl ExtFs {
                 None => return Err(Error::recorded(code::EXT_OPEN, format!("{label_for_logs}: {e}"))),
             },
         };
+        // ext4-view needs 256-byte inodes when the volume carries metadata checksums: on a
+        // volume with 128-byte inodes (ext2/3, or ext4 made with 128-byte inodes) and that
+        // feature set it refuses every inode, the root included, so a walk floods with a
+        // per-file error on each. Caught once here, so the volume is skipped with one clear
+        // line. A 128-byte-inode volume without metadata checksums is read normally.
+        if let Some(sb) = reader.bytes_at(SUPERBLOCK_AT, SUPERBLOCK_LEN) {
+            const RO_COMPAT_METADATA_CSUM: u32 = 0x0400;
+            let inode_size = u16::from_le_bytes([sb[0x58], sb[0x59]]);
+            let ro_compat = u32::from_le_bytes([sb[0x64], sb[0x65], sb[0x66], sb[0x67]]);
+            if inode_size == 128 && ro_compat & RO_COMPAT_METADATA_CSUM != 0 {
+                return Err(Error::recorded(code::EXT_OPEN, format!("{label_for_logs}: 128-byte inodes with metadata checksums; this reader needs 256-byte inodes to read such a volume")));
+            }
+        }
         let label = fs.label().to_str().ok().map(|s| s.trim_end_matches('\0').to_string()).filter(|s| !s.is_empty());
         let uuid = format!("{}", fs.uuid());
         diag::info(code::EXT_OPENED, format!("{label_for_logs}: label {:?}, uuid {uuid}", label.as_deref().unwrap_or("")));
