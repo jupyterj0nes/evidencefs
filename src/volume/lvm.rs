@@ -209,6 +209,7 @@ impl LvmSet {
 /// A volume group assembled from one or more physical volumes (disks). Each logical volume
 /// is read across the PVs that hold its extents.
 pub struct VolumeGroup {
+    pub(crate) coordinates: Arc<meta::Group>,
     sources: Vec<usize>,
     issues: HashMap<String, String>,
     vg_name: String,
@@ -349,7 +350,12 @@ impl VolumeGroup {
             lvs.push(LogicalVolume {vg:vg_name.clone(),vg_id:vg_id.clone(),origin,name,size,kind});
         }
         lvs.sort_by(|a,b| a.name.cmp(&b.name));
-        let vg = VolumeGroup {sources,issues,vg_name:vg_name.clone(),vg_id,pvs,lvs,readers};
+        // Retain the selected metadata generation. A split PV data area
+        // does not have a single affine PE-to-PV translation.
+        let mut coordinates = reference.clone();
+        coordinates.pvs.retain(|p| pvs.get(&p.name).is_some_and(|h| h.areas.len() == 1));
+        coordinates.lvs.retain(|l| !issues.contains_key(&l.name));
+        let vg = VolumeGroup {coordinates:Arc::new(coordinates),sources,issues,vg_name:vg_name.clone(),vg_id,pvs,lvs,readers};
         if vg.lvs.is_empty() {
             diag::warn(code::LVM_NO_LVS, vg_name);
         } else {

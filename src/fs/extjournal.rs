@@ -168,6 +168,7 @@ pub struct RawInode {
     pub size: u64,
     pub atime: u32,
     pub ctime: u32,
+    pub ctime_extra: Option<u32>,
     pub mtime: u32,
     pub dtime: u32,
     pub crtime: Option<u32>,
@@ -195,6 +196,7 @@ impl RawInode {
             size: u32le(b, 4) as u64 | ((u32le(b, 108) as u64) << 32),
             atime: u32le(b, 8),
             ctime: u32le(b, 12),
+            ctime_extra: (b.len() >= 136 && extra >= 8).then(||u32le(b,132)),
             mtime: u32le(b, 16),
             dtime: u32le(b, 20),
             crtime,
@@ -232,6 +234,8 @@ pub struct Extent {
     pub logical: u32,
     pub len: u32,
     pub physical: u64,
+    /// Allocated space whose contents read as zero at the filesystem layer.
+    pub unwritten: bool,
 }
 
 type ExtentEntry = (u32, u32, u64);
@@ -330,7 +334,7 @@ impl Volume {
         let bs = self.geo.block_size;
         let blk = self.read_block(table + off / bs).ok()?;
         let o = (off % bs) as usize;
-        RawInode::parse(ino, &blk[o..o + self.geo.inode_size as usize])
+        RawInode::parse(ino, blk.get(o..o + self.geo.inode_size as usize)?)
     }
 
     /// Every extent of an inode, index nodes followed, in logical order.
@@ -348,10 +352,13 @@ impl Volume {
                     break;
                 }
                 let Some((depth, entries)) = parse_extent_node(&node) else { continue };
-                for (logical, len, phys) in entries {
+                for (slot, (logical, len, phys)) in entries.into_iter().enumerate() {
                     if depth == 0 {
                         if len > 0 && phys < self.geo.blocks_count {
-                            out.push(Extent { logical, len, physical: phys });
+                            // parse_extent_node validated this entry. 32768 is
+                            // a full initialized extent, larger values are unwritten.
+                            let unwritten = u16le(&node, 16 + 12 * slot) > 32768;
+                            out.push(Extent { logical, len, physical: phys, unwritten });
                         }
                     } else if let Ok(b) = self.read_block(phys) {
                         stack.push((b, depth_guard + 1));
@@ -362,7 +369,7 @@ impl Volume {
             for i in 0..12 {
                 let p = u32le(&inode.block, i * 4) as u64;
                 if p != 0 && p < self.geo.blocks_count {
-                    out.push(Extent { logical: i as u32, len: 1, physical: p });
+                    out.push(Extent { logical: i as u32, len: 1, physical: p, unwritten: false });
                 }
             }
             let ind = u32le(&inode.block, 48) as u64;
@@ -371,7 +378,7 @@ impl Volume {
                     for (i, c) in b.as_chunks::<4>().0.iter().enumerate() {
                         let p = u32le(c, 0) as u64;
                         if p != 0 && p < self.geo.blocks_count {
-                            out.push(Extent { logical: 12 + i as u32, len: 1, physical: p });
+                            out.push(Extent { logical: 12 + i as u32, len: 1, physical: p, unwritten: false });
                         }
                     }
                 }

@@ -652,6 +652,48 @@ impl FileSystem for ExFatFs {
         Ok(self.list(path)?.iter().map(|i| i.entry.clone()).collect())
     }
 
+    fn fill_page(
+        &self,
+        path: &str,
+        stream: Option<&str>,
+        offset: u64,
+        buf: &mut [u8],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        if parse_deleted(path).is_some() {
+            return super::inspect::stream_page(self, path, stream, offset, buf, cancel);
+        }
+        let it = self.find(path)?;
+        let valid = it.ext.valid.min(it.ext.size);
+        let chain = self.clusters_of(&it.ext, Some(valid.div_ceil(self.cluster)), path);
+        super::inspect::clusters(&self.r, offset, buf, self.cluster, valid, &chain, |c| self.offset(c))
+    }
+    fn layout(&self, e: &Entry, _stream: Option<&str>) -> Result<super::inspect::Layout> {
+        let mut out = super::inspect::Layout::default();
+        out.field("Cluster bytes", self.cluster);
+        if e.deleted || !e.is_file() {
+            return Ok(out);
+        }
+        let path = &e.path;
+        let it = self.find(path)?;
+        let valid = it.ext.valid.min(it.ext.size);
+        let chain = self.clusters_of(&it.ext, Some(valid.div_ceil(self.cluster)), path);
+        if let Some(first) = chain.first() {
+            out.field("First cluster", first);
+        }
+        for (i, c) in chain.into_iter().enumerate() {
+            let at = i as u64 * self.cluster;
+            out.push(
+                at,
+                Some(self.offset(c)),
+                self.cluster.min(valid.saturating_sub(at)),
+                "data",
+            )?;
+        }
+        out.push(valid, None, e.size.saturating_sub(valid), "uninitialised")?;
+        Ok(out)
+    }
+
     fn copy_to(&self, path: &str, stream: Option<&str>, sink: Sink<'_>, progress: Option<Progress<'_>>) -> Result<u64> {
         if let Some(s) = stream.filter(|s| !s.is_empty()) {
             return Err(Error::new(fscode::FS_STREAM_NOT_FOUND, format!("{path}:{s}")));
@@ -949,6 +991,7 @@ mod tests {
             assert_eq!(fs.read("/NOTES.TXT", None, 100).unwrap(), b"meeting at nine", "names ignore case");
             assert_eq!(fs.read("/chained.bin", None, 1 << 20).unwrap(), b, "a FAT chain in reverse order");
             assert_eq!(fs.read("/empty.txt", None, 100).unwrap(), b"");
+            assert_eq!(fs.read_range("/chained.bin",None,496,4096).unwrap(),b[496..4592]);
             let long = "/DCIM/100CANON/a long name with \u{f1} and more than fifteen characters.mov";
             assert_eq!(fs.read(long, None, 1 << 20).unwrap(), b, "a name over several entries");
             assert_eq!(fs.read("/dcim/100canon/img_0001.jpg", None, 100).unwrap(), b"\xff\xd8\xff\xe0 a photo");
@@ -1052,6 +1095,8 @@ mod tests {
         }
         short[at + 32 + 8..at + 32 + 16].copy_from_slice(&4u64.to_le_bytes());
         let fs = open(short);
+        assert_eq!(fs.read_range("/notes.txt",None,2,6).unwrap(),b"et\0\0\0\0");
+        assert_eq!(fs.layout(&fs.metadata("/notes.txt").unwrap(),None).unwrap().runs.last().unwrap().volume,None);
         assert_eq!(fs.read("/notes.txt", None, 100).unwrap(), b"meet\0\0\0\0\0\0\0\0\0\0\0");
         assert!(crate::diag::has(code::EXFAT_VALID_LENGTH));
     }

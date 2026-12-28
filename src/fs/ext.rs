@@ -304,6 +304,102 @@ impl FileSystem for ExtFs {
         Ok(out)
     }
 
+    fn fill_page(
+        &self,
+        path: &str,
+        stream: Option<&str>,
+        offset: u64,
+        buf: &mut [u8],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        let norm = normalize_posix(path);
+        if parse_deleted_normalized(&norm).is_some() {
+            return super::inspect::stream_page(self, path, stream, offset, buf, cancel);
+        }
+        let f = self.fs.open(norm.as_str()).map_err(|e| map_err(e, path))?;
+        super::inspect::seek_page(f, offset, buf)
+    }
+    fn layout(&self, e: &Entry, _stream: Option<&str>) -> Result<super::inspect::Layout> {
+        let mut out = super::inspect::Layout::default();
+        if e.deleted {
+            return Ok(out);
+        }
+        let norm = normalize_posix(&e.path);
+        let meta = self
+            .fs
+            .symlink_metadata(norm.as_str())
+            .map_err(|err| map_err(err, &e.path))?;
+        out.field("Mode", format!("{:o}", meta.mode()));
+        out.field("UID", meta.uid());
+        out.field("GID", meta.gid());
+        let mut vol = super::extjournal::Volume::open(self.reader.clone())?;
+        let mut number = 2;
+        for component in norm.split('/').filter(|s| !s.is_empty()) {
+            let Some(parent) = vol.read_inode(number) else {
+                return Ok(out);
+            };
+            if !parent.is_dir() {
+                return Ok(out);
+            }
+            let mut found = None;
+            for b in vol.block_list(&parent, 16384) {
+                let bytes = vol.read_block(b)?;
+                if let Some(dir) = super::extjournal::parse_dir_block(&bytes) {
+                    if let Some(it) = dir.iter().find(|it| it.ino != 0 && it.name == component) {
+                        found = Some(it.ino);
+                        break;
+                    }
+                }
+            }
+            let Some(next) = found else { return Ok(out) };
+            number = next;
+        }
+        let Some(i) = vol.read_inode(number) else {
+            return Ok(out);
+        };
+        if i.uid != meta.uid() || i.gid != meta.gid() || (e.is_file() && i.size != meta.len()) {
+            return Ok(out);
+        }
+        let extra = i.ctime_extra.unwrap_or(0);
+        let nanos = extra >> 2;
+        if nanos < 1_000_000_000 {
+            let secs = i.ctime as i32 as i64 + ((extra as i64 & 3) << 32);
+            out.changed = Some(Timestamp::from_unix(secs, nanos));
+        }
+        out.record = Some(number as u64);
+        out.field("Inode", number);
+        out.field("Generation", i.generation);
+        out.field("Links", i.links);
+        out.field("Flags", format!("{:#x}", i.flags));
+        let bs = vol.geo.block_size;
+        out.field("Block size", bs);
+        if i.is_regular() {
+            for x in vol.extents(&i) {
+                let at = x.logical as u64 * bs;
+                if at >= i.size {
+                    continue;
+                }
+                if x.physical
+                    .checked_add(u64::from(x.len))
+                    .is_none_or(|end| end > vol.geo.blocks_count)
+                {
+                    return Err(Error::new(fscode::FS_LAYOUT_INVALID, e.path.clone()));
+                }
+                let pos = x
+                    .physical
+                    .checked_mul(bs)
+                    .ok_or_else(|| Error::new(fscode::FS_LAYOUT_INVALID, e.path.clone()))?;
+                let (physical, kind) = if x.unwritten {
+                    (None, "unwritten")
+                } else {
+                    (Some(pos), "allocated")
+                };
+                out.push(at, physical, (x.len as u64 * bs).min(i.size - at), kind)?;
+            }
+        }
+        Ok(out)
+    }
+
     fn copy_to(&self, path: &str, stream: Option<&str>, sink: Sink<'_>, progress: Option<Progress<'_>>) -> Result<u64> {
         let norm = normalize_posix(path);
         if stream.is_some_and(|s| !s.is_empty()) {

@@ -153,6 +153,59 @@ impl FileSystem for XfsFs {
         Ok(out)
     }
 
+    fn fill_page(
+        &self,
+        path: &str,
+        stream: Option<&str>,
+        offset: u64,
+        buf: &mut [u8],
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        if stream.is_some() {
+            return Err(Error::new(fscode::FS_STREAM_NOT_FOUND, path.to_string()));
+        }
+        let (inode, raw) = self.lookup(path)?;
+        let n = self
+            .fs
+            .read_at(&inode, &raw, offset, buf)
+            .map_err(|err| Error::new(code::XFS_READ, format!("{err:?}")))?;
+        if n != buf.len() {
+            return Err(Error::new(fscode::FS_RANGE_SHORT, path.to_string()));
+        }
+        Ok(())
+    }
+    fn layout(&self, e: &Entry, _stream: Option<&str>) -> Result<super::inspect::Layout> {
+        let mut out = super::inspect::Layout::default();
+        let (i, raw) = self.lookup(&e.path)?;
+        out.field("Mode", format!("{:o}", i.mode));
+        out.field("UID", i.uid);
+        out.field("GID", i.gid);
+        out.field("Links", i.nlink);
+        out.field("Generation", i.gen);
+        out.field("Flags", format!("{:#x}", i.flags));
+        let sb = self.fs.superblock();
+        let bs = sb.blocksize as u64;
+        if i.is_regular_file() {
+            for x in self
+                .fs
+                .data_extents(&i, &raw)
+                .map_err(|err| Error::new(code::XFS_READ, format!("{err:?}")))?
+            {
+                let at = x.startoff.saturating_mul(bs);
+                if at >= i.size {
+                    continue;
+                }
+                out.push(
+                    at,
+                    Some(sb.fsblock_offset(x.startblock)),
+                    x.blockcount.saturating_mul(bs).min(i.size - at),
+                    if x.unwritten { "unwritten" } else { "data" },
+                )?;
+            }
+        }
+        Ok(out)
+    }
+
     fn copy_to(&self, path: &str, stream: Option<&str>, sink: Sink<'_>, progress: Option<Progress<'_>>) -> Result<u64> {
         if stream.is_some_and(|s| !s.is_empty()) {
             return Err(Error::new(fscode::FS_STREAM_NOT_FOUND, path.to_string()));

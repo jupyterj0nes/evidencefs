@@ -239,7 +239,55 @@ pub struct Group {
     pub lvs: Vec<Lv>,
 }
 
+/// A range on a named physical volume. The offset includes its PE start
+/// and excludes any enclosing partition table or disk container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Coordinate<'a> {
+    pub name: &'a str,
+    pub uuid: &'a str,
+    pub offset: u64,
+    pub available: u64,
+}
+
 impl Group {
+    pub(crate) fn coordinate(&self, lv: &str, at: u64) -> Option<Coordinate<'_>> {
+        let extent = self.extent_sectors.checked_mul(512)?;
+        let pe = at.checked_div(extent)?;
+        let segments = &self.lv(lv)?.segments;
+        let s = segments.get(segments.partition_point(|s| s.start <= pe).checked_sub(1)?)?;
+        let n = s.stripe_count;
+        if s.kind != "striped" || n == 0 || n != s.areas.len() as u64 {
+            return None;
+        }
+        let length = s.count.checked_mul(extent)?;
+        let rel = at.checked_sub(s.start.checked_mul(extent)?)?;
+        if rel >= length {
+            return None;
+        }
+        let stripe = if n == 1 {
+            length
+        } else {
+            s.stripe_size.checked_mul(512)?
+        };
+        let unit = rel.checked_div(stripe)?;
+        let (name, first) = s.areas.get((unit % n) as usize)?;
+        let pv = self.pvs.iter().find(|p| p.name == *name)?;
+        let offset = pv
+            .pe_start
+            .checked_mul(512)?
+            .checked_add(first.checked_mul(extent)?)?
+            .checked_add((unit / n).checked_mul(stripe)?)?
+            .checked_add(rel % stripe)?;
+        let available = (stripe - rel % stripe).min(length - rel);
+        offset.checked_add(available)?;
+        Some(Coordinate {
+            name: &pv.name,
+            uuid: &pv.id,
+            offset,
+            available,
+        })
+    }
+
     /// Resolve the label UUID against this generation. Aliases like pv0 may be reused.
     pub fn physical_volume(&self, label_id: &str) -> Option<&Pv> {
         self.pvs.iter().find(|pv| pv.id.replace('-', "") == label_id)
@@ -403,4 +451,54 @@ pub fn read_pv_uuid<R: Read + Seek + ?Sized>(reader: &mut R, pv_offset: u64) -> 
 /// The group the physical volume at `pv_offset` belongs to, as its own metadata tells it.
 pub fn read_group<R: Read + Seek + ?Sized>(reader: &mut R, pv_offset: u64) -> Option<Group> {
     group_of_text(&read_text(reader, pv_offset)?)
+}
+
+#[cfg(test)]
+mod coordinate_tests {
+    use super::*;
+    fn group() -> Group {
+        group_of_text(r#"vg {
+            id="group" seqno=1 extent_size=8192
+            physical_volumes { pv0 { id="one" pe_start=2048 } pv1 { id="two" pe_start=4096 } }
+            logical_volumes {
+                data { id="data" status=["VISIBLE"]
+                    segment1 { start_extent=0 extent_count=331 type="striped" stripe_count=1 stripes=["pv0",0] }
+                    segment2 { start_extent=331 extent_count=949 type="striped" stripe_count=1 stripes=["pv1",7] }
+                }
+                split { id="split" status=["VISIBLE"]
+                    segment1 { start_extent=0 extent_count=8 type="striped" stripe_count=2 stripe_size=128 stripes=["pv0",3,"pv1",5] }
+                }
+            }
+        }"#).unwrap()
+    }
+    const M: u64 = 1 << 20;
+    #[test]
+    fn linear_crosses_exactly_at_pe_331() {
+        let g = group();
+        let end = g.coordinate("data", 331 * 4 * M - 1).unwrap();
+        assert_eq!((end.name, end.offset, end.available), ("pv0", M + 331 * 4 * M - 1, 1));
+        let next = g.coordinate("data", 331 * 4 * M).unwrap();
+        assert_eq!((next.uuid, next.offset, next.available), ("two", 30 * M, 949 * 4 * M));
+        assert!(g.coordinate("data", 1280 * 4 * M).is_none());
+    }
+    #[test]
+    fn stripe_boundary_changes_pv_and_row() {
+        let g = group();
+        for n in 0..10 {
+            let c = g.coordinate("split", n * 65536 + 100).unwrap();
+            assert_eq!(c.offset, (if n % 2 == 0 { 13 } else { 22 }) * M + (n / 2) * 65536 + 100);
+            assert_eq!(c.available, 65436);
+        }
+    }
+    #[test]
+    fn unavailable_not_inferred() {
+        let mut g = group();
+        g.pvs.remove(1);
+        assert!(g.coordinate("data", 331 * 4 * M).is_none());
+        assert!(g.coordinate("other", 0).is_none());
+        g.lvs.iter_mut().find(|l| l.name == "data").unwrap().segments[0].kind = "thin".into();
+        assert!(g.coordinate("data", 0).is_none());
+        g.extent_sectors = 0;
+        assert!(g.coordinate("split", 1).is_none());
+    }
 }

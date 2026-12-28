@@ -412,6 +412,83 @@ impl FileSystem for NtfsFs {
         Ok(out)
     }
 
+    fn fill_page(
+        &self,
+        path: &str,
+        stream: Option<&str>,
+        offset: u64,
+        buf: &mut [u8],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        if parse_deleted(path).is_some() {
+            return super::inspect::stream_page(self, path, stream, offset, buf, cancel);
+        }
+        let mut guard = self.lock()?;
+        let r: &mut SharedReader = &mut guard;
+        let f = self.navigate(r, path)?;
+        let bad = |err: ntfs::NtfsError| Error::new(code::NTFS_ATTRIBUTE, err.to_string());
+        let item = f
+            .data(r, stream.unwrap_or(""))
+            .ok_or_else(|| Error::new(fscode::FS_STREAM_NOT_FOUND, path.to_string()))?
+            .map_err(bad)?;
+        let a = item.to_attribute().map_err(bad)?;
+        let v = a.value(r).map_err(bad)?;
+        super::inspect::seek_page(v.attach(r), offset, buf)
+    }
+    fn layout(&self, e: &Entry, stream: Option<&str>) -> Result<super::inspect::Layout> {
+        let mut out = super::inspect::Layout::default();
+        if e.deleted {
+            return Ok(out);
+        }
+        let mut guard = self.lock()?;
+        let r: &mut SharedReader = &mut guard;
+        let f = self.navigate(r, &e.path)?;
+        out.field("MFT record", f.file_record_number());
+        out.field("Sequence", f.sequence_number());
+        out.field("Links", f.hard_link_count());
+        out.field("Flags", format!("{:?}", f.flags()));
+        out.field("Record size", self.record_size());
+        if let Some(pos) = f.position().value() {
+            out.field("Record offset", format!("{pos:#x}"));
+        }
+        if let Ok(si) = f.info() {
+            out.field("Attributes", format!("{:?}", si.file_attributes()));
+        }
+        let bad = |err: ntfs::NtfsError| Error::new(code::NTFS_ATTRIBUTE, err.to_string());
+        if let Some(item) = f.data(r, stream.unwrap_or("")) {
+            let item = item.map_err(bad)?;
+            let attr = item.to_attribute().map_err(bad)?;
+            let value = attr.value(r).map_err(bad)?;
+            use ntfs::attribute_value::NtfsAttributeValue as V;
+            match &value {
+                V::NonResident(n) => {
+                    let mut at = 0;
+                    for run in n.data_runs() {
+                        let run = run.map_err(bad)?;
+                        let length = run.allocated_size().min(value.len() - at);
+                        let pos = run.data_position().value().map(|n| n.get());
+                        out.push(at, pos, length, if pos.is_some() { "data" } else { "hole" })?;
+                        at += length;
+                        if at == value.len() {
+                            break;
+                        }
+                    }
+                }
+                V::Resident(_) => {
+                    out.field("Storage", "MFT resident");
+                    out.push(
+                        0,
+                        value.data_position().value().map(|n| n.get()),
+                        value.len(),
+                        "resident",
+                    )?;
+                }
+                _ => out.field("Storage", "Attribute list. Mapping unavailable"),
+            }
+        }
+        Ok(out)
+    }
+
     fn copy_to(&self, path: &str, stream: Option<&str>, sink: Sink<'_>, progress: Option<Progress<'_>>) -> Result<u64> {
         let mut guard = self.lock()?;
         let r: &mut SharedReader = &mut guard;

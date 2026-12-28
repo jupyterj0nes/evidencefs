@@ -10,6 +10,7 @@ pub mod fat;
 pub mod extjournal;
 pub mod folder;
 pub mod mft;
+pub mod inspect;
 pub mod ntfs;
 pub mod tarfs;
 pub mod xfs;
@@ -42,6 +43,13 @@ pub mod code {
         FS_DELETED_NOT_FOUND = 616, "no deleted entry has that record or inode number under $DELETED; list $DELETED to see the ones there are";
         FS_DELETED_UNRECOVERABLE = 617, "the deleted entry's metadata is listed but its content cannot be read back: a directory, clusters reused or unknown, compressed data, or a bare $MFT without the volume";
         FS_DELETED_LISTED = 618, "the deleted entries of a file system were listed: how many, how many recoverable";
+        FS_RANGE_LIMIT = 620, "requested page exceeds the byte limit";
+        FS_RANGE_OFFSET = 621, "the requested byte offset exceeds the stream length";
+        FS_RANGE_SHORT = 622, "the reader returned fewer bytes than the filesystem declared";
+        FS_RANGE_SEEK = 623, "could not position the reader in this stream";
+        FS_LAYOUT_INVALID = 624, "the filesystem reported an invalid extent";
+        FS_LAYOUT_LIMIT = 625, "too many extents for an interactive layout";
+        FS_RANGE_CANCEL = 626, "the page read was cancelled";
         FS_CHANGES_UNSUPPORTED = 619, "this file system keeps no journal of changes that the reader can list (folders, zips, FAT, XFS); an NTFS volume does while its change journal is on, open the image instead of a copied tree";
     }
 }
@@ -402,6 +410,26 @@ pub trait FileSystem {
     /// Streams the content of a file (or of one of its alternate data streams) into
     /// `sink`, calling `progress` as it goes. Returns the bytes written.
     fn copy_to(&self, path: &str, stream: Option<&str>, sink: Sink<'_>, progress: Option<Progress<'_>>) -> Result<u64>;
+
+    /// Read at most one bounded page. Offsets are relative to the file or named stream.
+    fn read_range(&self, path: &str, stream: Option<&str>, offset: u64, length: usize) -> Result<Vec<u8>> {
+        self.read_range_cancel(path, stream, offset, length, &std::sync::atomic::AtomicBool::new(false))
+    }
+
+    /// Like read_range, with cooperative cancellation during sequential decoding.
+    fn read_range_cancel(&self, path: &str, stream: Option<&str>, offset: u64, length: usize, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<u8>> {
+        inspect::page(self, path, stream, offset, length, cancel)
+    }
+
+    #[doc(hidden)]
+    fn fill_page(&self, path: &str, stream: Option<&str>, offset: u64, buf: &mut [u8], cancel: &std::sync::atomic::AtomicBool) -> Result<()> {
+        inspect::stream_page(self, path, stream, offset, buf, cancel)
+    }
+
+    /// Extended, filesystem-specific metadata. Extents are always volume-relative.
+    fn layout(&self, _entry: &Entry, _stream: Option<&str>) -> Result<inspect::Layout> {
+        Ok(inspect::Layout::default())
+    }
 
     /// The content of a file up to `limit` bytes (refused above it with [`code::FS_FILE_TOO_LARGE`]).
     fn read(&self, path: &str, stream: Option<&str>, limit: u64) -> Result<Vec<u8>> {

@@ -22,6 +22,7 @@ pub mod code {
 /// A folder as a file system.
 pub struct FolderFs {
     root: PathBuf,
+    resolved_root: PathBuf,
 }
 
 impl FolderFs {
@@ -31,8 +32,14 @@ impl FolderFs {
         if !meta.is_dir() {
             return Err(Error::recorded(code::FOLDER_NOT_FOUND, format!("{}: not a directory", root.display())));
         }
+        // The user can explicitly select a directory via an alias. Resolve
+        // it once, while retaining the intake path for display. Links seen
+        // during enumeration are evidence entries and are never traversed.
+        let resolved_root = std::fs::canonicalize(root).map_err(|e| {
+            Error::recorded(code::FOLDER_NOT_FOUND, format!("{}: {e}", root.display()))
+        })?;
         diag::info(code::FOLDER_LISTED, root.display().to_string());
-        Ok(FolderFs { root: root.to_path_buf() })
+        Ok(FolderFs { root: root.to_path_buf(), resolved_root })
     }
 
     /// The folder.
@@ -45,9 +52,28 @@ impl FolderFs {
         if escapes(path) {
             return Err(Error::recorded(fscode::FS_PATH_ESCAPES, path.to_string()));
         }
-        let mut p = self.root.clone();
-        for c in components(&normalize(path)) {
+        let mut p = self.resolved_root.clone();
+        let norm = normalize(path);
+        let mut parts = components(&norm).into_iter().peekable();
+        while let Some(c) = parts.next() {
+            if !matches!(Path::new(c).components().next(), Some(std::path::Component::Normal(_)))
+                || (cfg!(windows) && c.contains(':'))
+            {
+                return Err(Error::new(fscode::FS_PATH_ESCAPES, path.to_string()));
+            }
             p.push(c);
+            if parts.peek().is_some() {
+                let meta = std::fs::symlink_metadata(&p).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        Error::new(fscode::FS_NOT_FOUND, path.to_string())
+                    } else {
+                        Error::recorded(code::FOLDER_METADATA, format!("{path}: {e}"))
+                    }
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(Error::new(fscode::FS_SYMLINK_NOT_FOLLOWED, path.to_string()));
+                }
+            }
         }
         Ok(p)
     }
@@ -114,7 +140,7 @@ impl FileSystem for FolderFs {
     fn read_dir(&self, path: &str) -> Result<Vec<Entry>> {
         let host = self.host_path(path)?;
         let dir = normalize(path);
-        let meta = std::fs::metadata(&host).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { Error::new(fscode::FS_NOT_FOUND, path.to_string()) } else { Error::recorded(code::FOLDER_METADATA, format!("{path}: {e}")) })?;
+        let meta = std::fs::symlink_metadata(&host).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { Error::new(fscode::FS_NOT_FOUND, path.to_string()) } else { Error::recorded(code::FOLDER_METADATA, format!("{path}: {e}")) })?;
         if !meta.is_dir() {
             return Err(Error::new(fscode::FS_NOT_A_DIR, path.to_string()));
         }
@@ -146,6 +172,24 @@ impl FileSystem for FolderFs {
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
+    }
+
+    fn fill_page(
+        &self,
+        path: &str,
+        stream: Option<&str>,
+        offset: u64,
+        buf: &mut [u8],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        let host = self.host_path(path)?;
+        let meta = self.metadata(path)?;
+        super::inspect::stream_size(&meta, stream)?;
+        if stream.is_some_and(|s| !s.is_empty()) {
+            return super::inspect::stream_page(self, path, stream, offset, buf, cancel);
+        }
+        let f = std::fs::File::open(host).map_err(|e| Error::new(code::FOLDER_READ, e.to_string()))?;
+        super::inspect::seek_page(f, offset, buf)
     }
 
     fn copy_to(&self, path: &str, stream: Option<&str>, sink: Sink<'_>, progress: Option<Progress<'_>>) -> Result<u64> {

@@ -240,6 +240,13 @@ Every code evidencefs can record, with what it means and what to do about it. Th
 | `EF617_FS_DELETED_UNRECOVERABLE` | the deleted entry's metadata is listed but its content cannot be read back: a directory, clusters reused or unknown, compressed data, or a bare $MFT without the volume |
 | `EF618_FS_DELETED_LISTED` | the deleted entries of a file system were listed: how many, how many recoverable |
 | `EF619_FS_CHANGES_UNSUPPORTED` | this file system keeps no journal of changes that the reader can list (folders, zips, FAT, XFS); an NTFS volume does while its change journal is on, open the image instead of a copied tree |
+| `EF620_FS_RANGE_LIMIT` | requested page exceeds the byte limit |
+| `EF621_FS_RANGE_OFFSET` | the requested byte offset exceeds the stream length |
+| `EF622_FS_RANGE_SHORT` | the reader returned fewer bytes than the filesystem declared |
+| `EF623_FS_RANGE_SEEK` | could not position the reader in this stream |
+| `EF624_FS_LAYOUT_INVALID` | the filesystem reported an invalid extent |
+| `EF625_FS_LAYOUT_LIMIT` | too many extents for an interactive layout |
+| `EF626_FS_RANGE_CANCEL` | the page read was cancelled |
 | `EF650_EXTRACT_DEST_CREATE` | the destination folder could not be created; check the path, permissions and free space |
 | `EF651_EXTRACT_WRITE` | writing the copy failed; the disk is full, the path is too long, or the file is locked |
 | `EF652_EXTRACT_READ` | reading the source failed part-way; the copy is incomplete and was removed |

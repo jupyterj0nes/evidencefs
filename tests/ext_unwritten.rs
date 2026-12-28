@@ -17,6 +17,14 @@ fn unwritten_middle_block_is_zero_without_displacing_the_last() {
     assert_eq!(&data[0..5], b"FIRST");
     assert_eq!(&data[8192..8196], b"LAST");
     assert!(data[4096..8192].iter().all(|&b| b == 0));
+    let page = fs.read_range("/example", None, 4094, 4102).unwrap();
+    assert_eq!(page, data[4094..8196]);
+    let e = fs.metadata("/example").unwrap();
+    let map = fs.layout(&e, None).unwrap();
+    let hole = map.runs.iter().find(|r| r.file == 4096).unwrap();
+    assert_eq!(hole.kind, "unwritten");
+    assert_eq!(hole.volume, None);
+    assert_eq!(hole.length, 4096);
     // sha256sum on the mounted filesystem under Linux 6.12.
     assert_eq!(
         format!("{:x}", Sha256::digest(&data)),

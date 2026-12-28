@@ -169,6 +169,11 @@ pub struct Evidence {
     /// stay alive for logical volumes whose extents span them). `image` is the first.
     #[allow(dead_code)]
     extra_images: Vec<Image>,
+    // Direct partitions and VSS stores precede logical and nested mounts in open_images.
+    // Index their actual disks without inferring identity from the display label.
+    mount_disks: Vec<PathBuf>,
+    assembled: bool,
+    coordinates: std::collections::HashMap<String,std::sync::Arc<volume::lvm::meta::Group>>,
 }
 
 impl std::fmt::Debug for Evidence {
@@ -185,26 +190,67 @@ impl Evidence {
     /// Resolve the reader that supplied an artifact. Nested archives inherit
     /// their physical mount. An ambiguous parent cannot establish a location.
     pub fn origin_prefix(&self, index: usize) -> Option<std::sync::Arc<str>> {
-        use crate::provenance::{acquisition, Location};
-        let id = acquisition()?;
-        let mut mount = self.mounts.get(index)?;
+        let id = crate::provenance::acquisition()?;
+        Some(self.origin_location(index)?.prefix(id).into())
+    }
+
+    /// Ordered sources for a synthetic block device. The first member
+    /// alone cannot identify the device or any particular stored extent.
+    pub fn assembled_sources(&self) -> Option<&[PathBuf]> {
+        self.assembled.then(|| self.image.as_ref().map(|img| img.segments.as_slice())).flatten()
+    }
+
+    /// Beginning of a direct partition in the logical disk image. Never
+    /// return a physical member offset for a virtual array or snapshot.
+    pub fn partition_start(&self, index: usize) -> Option<u64> {
+        match &self.mounts.get(index)?.source {
+            MountSource::Volume(v) if !self.assembled => Some(v.offset),
+            _ => None,
+        }
+    }
+
+    /// Translate a linear or striped LV byte into a PV-relative coordinate.
+    /// The span stops at the next stripe or segment boundary.
+    pub fn pv_coordinate(&self,index:usize,at:u64)->Option<volume::lvm::meta::Coordinate<'_>>{
+        let MountSource::LogicalVolume{lv,..}=&self.mounts.get(index)?.source else{return None};
+        if at>=lv.size{return None}
+        self.coordinates.get(&lv.vg_id)?.coordinate(&lv.name,at)
+    }
+
+    /// Source coordinates independent of the current process environment.
+    pub fn origin_location(&self, index: usize) -> Option<crate::provenance::Location> {
+        use crate::provenance::Location;
+        let mut current = index;
         for _ in 0..self.mounts.len() {
-            let location = match &mount.source {
+            let disk = || self.mount_disks.get(current).or_else(|| {
+                (self.mount_disks.is_empty() && self.extra_images.is_empty()).then_some(&self.path)
+            });
+            let location = match &self.mounts.get(current)?.source {
                 MountSource::LogicalVolume { lv, .. } => Location::logical(lv),
-                MountSource::Volume(v) if self.extra_images.is_empty() => Location::partition(&self.path, v.offset, None),
-                MountSource::Snapshot { volume, snapshot } if self.extra_images.is_empty() =>
-                    Location::partition(&self.path, volume.offset, Some(snapshot.index)),
+                MountSource::Volume(v) => Location::partition(disk()?, v.offset, None),
+                MountSource::Snapshot { volume, snapshot } =>
+                    Location::partition(disk()?, volume.offset, Some(snapshot.index)),
                 MountSource::Nested { parent, .. } => {
-                    let mut parents = self.mounts.iter().filter(|m| &m.label == parent);
-                    mount = parents.next()?;
+                    let mut parents = self.mounts.iter().enumerate().filter(|(_, m)| &m.label == parent);
+                    current = parents.next()?.0;
                     if parents.next().is_some() { return None; }
                     continue;
                 }
                 _ => return None,
             };
-            return Some(location.prefix(id).into());
+            return Some(location);
         }
         None
+    }
+
+    /// Every disk and container segment backing this view. Exports must stay separate.
+    pub fn input_paths(&self) -> Vec<&Path> {
+        let mut paths=vec![self.path.as_path()];
+        for img in self.image.iter().chain(&self.extra_images) {
+            paths.push(img.path.as_path());
+            paths.extend(img.segments.iter().map(|p|p.as_path()));
+        }
+        paths
     }
 
     /// Opens anything: an image, a folder, an archive, a file.
@@ -220,7 +266,7 @@ impl Evidence {
 
     fn open_inner(path: &Path, opts: &OpenOptions, set: Option<&crate::LvmSet>) -> Result<Self> {
         let meta = std::fs::metadata(path).map_err(|e| Error::recorded(code::EVIDENCE_NOT_FOUND, format!("{}: {e}", path.display())))?;
-        let mut ev = Evidence { path: path.to_path_buf(), kind: EvidenceKind::Folder, image: None, volumes: Vec::new(), mounts: Vec::new(), triage: None, single_file: None, temp: None, extra_images: Vec::new() };
+        let mut ev = Evidence { path: path.to_path_buf(), kind: EvidenceKind::Folder, image: None, volumes: Vec::new(), mounts: Vec::new(), triage: None, single_file: None, temp: None, extra_images: Vec::new(), mount_disks: Vec::new(), assembled:false, coordinates:Default::default() };
         if meta.is_dir() {
             ev.kind = EvidenceKind::Folder;
             let fs = fs::folder::FolderFs::open(path)?;
@@ -291,7 +337,8 @@ impl Evidence {
     pub fn open_logical(paths: &[PathBuf], reader: source::SharedReader, opts: &OpenOptions) -> Result<Self> {
         let first = paths.first().ok_or_else(|| Error::recorded(code::EVIDENCE_NOT_FOUND, "no members"))?;
         let image = Image { path: first.clone(), kind: ImageKind::Raw, size: reader.len(), segments: paths.to_vec(), reader };
-        let mut ev = Evidence { path: first.clone(), kind: EvidenceKind::Image(image.kind), image: None, volumes: Vec::new(), mounts: Vec::new(), triage: None, single_file: None, temp: None, extra_images: Vec::new() };
+        let mut ev = Evidence { path: first.clone(), kind: EvidenceKind::Image(image.kind), image: None, volumes: Vec::new(), mounts: Vec::new(), triage: None, single_file: None, temp: None, extra_images: Vec::new(), mount_disks: Vec::new(), assembled:false, coordinates:Default::default() };
+        ev.assembled=true;
         let mut pvs = Vec::new();
         ev.volumes = ev.mount_image_volumes(&image, opts, &mut pvs);
         ev.mount_lvm_groups(pvs, opts);
@@ -312,7 +359,7 @@ impl Evidence {
     /// first image is the evidence's primary image; the rest are kept alive for their readers.
     pub fn open_images(paths: &[PathBuf], opts: &OpenOptions) -> Result<Self> {
         let first = paths.first().ok_or_else(|| Error::recorded(code::EVIDENCE_NOT_FOUND, "no images given".to_string()))?;
-        let mut ev = Evidence { path: first.clone(), kind: EvidenceKind::Folder, image: None, volumes: Vec::new(), mounts: Vec::new(), triage: None, single_file: None, temp: None, extra_images: Vec::new() };
+        let mut ev = Evidence { path: first.clone(), kind: EvidenceKind::Folder, image: None, volumes: Vec::new(), mounts: Vec::new(), triage: None, single_file: None, temp: None, extra_images: Vec::new(), mount_disks: Vec::new(), assembled:false, coordinates:Default::default() };
         let mut lvm_pvs: Vec<(source::SharedReader, String, Volume)> = Vec::new();
         let mut images: Vec<Image> = Vec::new();
         for (i, path) in paths.iter().enumerate() {
@@ -328,6 +375,7 @@ impl Evidence {
             }
             let start = ev.mounts.len();
             let volumes = ev.mount_image_volumes(&image, opts, &mut lvm_pvs);
+            ev.mount_disks.resize(ev.mounts.len(), path.clone());
             // Keep simple partitions and their VSS mounts distinct across members.
             // Logical volumes are added only after the complete group is assembled.
             if i > 0 {
@@ -427,6 +475,7 @@ impl Evidence {
     }
 
     fn mount_group(&mut self, vg: &crate::VolumeGroup, rep: &Volume) {
+        self.coordinates.insert(vg.vg_id().to_string(),vg.coordinates.clone());
         for lv in vg.logical_volumes() {
             let lv_label = lv.dir_name(rep.index);
             let reader = vg.reader(lv);
@@ -951,6 +1000,23 @@ mod tests {
         assert_eq!(Evidence::open(&d.join("disk.E02"), &OpenOptions::default()).unwrap_err().code, source::code::IMAGE_SECONDARY_SEGMENT);
         std::fs::remove_dir_all(&d).ok();
         std::fs::remove_file(&z).ok();
+    }
+
+    #[test]
+    fn each_direct_mount_keeps_its_disk_even_if_an_input_did_not_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["empty.raw", "first.raw", "other.raw"].map(|s| dir.path().join(s));
+        std::fs::write(&paths[0], vec![0; 65536]).unwrap();
+        let image = crate::fs::fat::testutil::volume(2880, 1, false, &[], None);
+        for p in &paths[1..] {
+            std::fs::write(p, &image).unwrap();
+        }
+        let ev = Evidence::open_images(&paths, &Default::default()).unwrap();
+        assert_eq!(ev.mounts.len(), 2);
+        for (i, p) in paths[1..].iter().enumerate() {
+            assert_eq!(ev.origin_location(i).unwrap(), crate::provenance::Location::partition(p, 0, None));
+        }
+        assert!(ev.origin_location(2).is_none());
     }
 
     #[test]
