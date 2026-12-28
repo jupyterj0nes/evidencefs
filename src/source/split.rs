@@ -106,7 +106,7 @@ impl Read for SplitRaw {
         let in_seg = self.pos - seg.start;
         let want = buf.len().min((seg.len - in_seg) as usize);
         if self.files[i].is_none() {
-            self.files[i] = Some(File::open(&seg.path)?);
+            self.files[i] = Some(super::open_file(&seg.path)?);
         }
         let f = self.files[i].as_mut().expect("just opened");
         f.seek(SeekFrom::Start(in_seg))?;

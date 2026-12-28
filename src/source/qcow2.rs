@@ -247,7 +247,7 @@ impl Qcow2Reader {
         if depth > MAX_BACKING_DEPTH {
             return Err("QCOW2 backing chain: more than 64 files deep (a loop?)".to_string());
         }
-        let mut file = File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+        let mut file = super::open_file(path).map_err(|e| format!("cannot open {path}: {e}"))?;
         let file_len = file.metadata().map_err(|e| format!("cannot stat {path}: {e}"))?.len();
         let h = parse_header(&mut file, file_len)?;
 
@@ -297,7 +297,7 @@ impl Qcow2Reader {
 
     /// The size of the virtual disk, from the header alone.
     pub fn probe_size(path: &str) -> Option<u64> {
-        let mut file = File::open(path).ok()?;
+        let mut file = super::open_file(path).ok()?;
         let len = file.metadata().ok()?.len();
         parse_header(&mut file, len).ok().map(|h| h.size)
     }
@@ -396,7 +396,7 @@ impl Qcow2Reader {
 fn open_backing(path: &Path, declared: Option<&str>, depth: usize) -> Result<(Box<dyn ReadSeek>, u64), String> {
     let shown = path.to_string_lossy().to_string();
     let mut magic = [0u8; 4];
-    let is_qcow = File::open(path).and_then(|mut f| f.read_exact(&mut magic)).map(|_| &magic == QCOW_MAGIC).unwrap_or(false);
+    let is_qcow = super::open_file(path).and_then(|mut f| f.read_exact(&mut magic)).map(|_| &magic == QCOW_MAGIC).unwrap_or(false);
     if is_qcow {
         let r = Qcow2Reader::open_at_depth(&shown, depth)?;
         let n = r.total_size();
@@ -404,7 +404,7 @@ fn open_backing(path: &Path, declared: Option<&str>, depth: usize) -> Result<(Bo
     }
     match declared {
         None | Some("raw") | Some("file") | Some("host_device") => {
-            let f = File::open(path).map_err(|e| format!("cannot open the backing file {shown}: {e}"))?;
+            let f = super::open_file(path).map_err(|e| format!("cannot open the backing file {shown}: {e}"))?;
             let n = f.metadata().map_err(|e| format!("cannot stat the backing file {shown}: {e}"))?.len();
             Ok((Box::new(f), n))
         }

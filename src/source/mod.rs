@@ -11,6 +11,28 @@ pub mod vhd;
 pub mod vmdk;
 
 use std::fs::File;
+
+/// Applications tracking evidence access can install their read-only file policy once,
+/// before starting any image workers. This includes lazy extents and backing files.
+pub struct ImageAccess {
+    pub open: fn(&Path) -> std::io::Result<File>,
+    pub list: fn(&Path) -> std::io::Result<Vec<PathBuf>>,
+    /// EWF2 is path-only, so the caller cannot enforce its open policy there.
+    pub path_only: fn(u64),
+}
+static ACCESS: std::sync::OnceLock<ImageAccess> = std::sync::OnceLock::new();
+
+pub fn set_image_access(access: ImageAccess) -> std::result::Result<(), ImageAccess> {
+    ACCESS.set(access)
+}
+
+fn open_file(path: impl AsRef<Path>) -> std::io::Result<File> {
+    match ACCESS.get() {
+        Some(policy) => (policy.open)(path.as_ref()),
+        None => File::open(path),
+    }
+}
+
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -319,7 +341,7 @@ pub fn is_device_path(path: &Path) -> bool {
 
 /// The format the first bytes of the file announce, if any.
 pub fn sniff_image(path: &Path) -> Option<ImageKind> {
-    let mut f = File::open(path).ok()?;
+    let mut f = open_file(path).ok()?;
     let mut head = [0u8; 64];
     let n = f.read(&mut head).ok()?;
     let head = &head[..n];
@@ -400,7 +422,7 @@ pub fn sniff_raw(path: &Path) -> bool {
         return false;
     }
     let mut head = vec![0u8; 4096];
-    match File::open(path) {
+    match open_file(path) {
         Ok(mut f) => f.read_exact(&mut head).is_ok() && looks_like_raw(&head),
         Err(_) => false,
     }
@@ -427,12 +449,19 @@ pub fn ewf_segments(first: &Path) -> Vec<PathBuf> {
     let Some(dir) = first.parent() else { return vec![first.to_path_buf()] };
     let Some(stem) = first.file_stem().map(|s| s.to_string_lossy().to_lowercase()) else { return vec![first.to_path_buf()] };
     let mut out: Vec<PathBuf> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
+    let first_ext = first.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let entries = match ACCESS.get() {
+        Some(policy) => (policy.list)(dir),
+        None => std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).collect()),
+    };
+    if let Ok(rd) = entries {
+        for p in rd {
             let name = lower_name(&p).unwrap_or_default();
             let Some((s, ext)) = name.rsplit_once('.') else { continue };
-            if s == stem && is_ewf_segment_ext(ext) {
+            let same_set = ext.len() == first_ext.len() && ext.as_bytes().first() == first_ext.as_bytes().first();
+            let letters = ext.len() == 3 && ext.as_bytes()[1..].iter().all(u8::is_ascii_alphabetic);
+            if s == stem && same_set && (is_ewf_segment_ext(ext) || letters) {
                 out.push(p);
             }
         }
@@ -442,6 +471,26 @@ pub fn ewf_segments(first: &Path) -> Vec<PathBuf> {
         out.push(first.to_path_buf());
     }
     out
+}
+
+/// EWF-specific diagnostics also need the chunk size exposed by the decoder.
+pub fn open_ewf(path: &Path) -> Result<ewf::EwfReader> {
+    ewf_reader(path, &ewf_segments(path))
+}
+
+fn ewf_reader(path: &Path, segs: &[PathBuf]) -> Result<ewf::EwfReader> {
+    match ACCESS.get() {
+        Some(_) if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("e01")) => {
+            let sources = segs.iter().map(|s| open_file(s).map(ewf::SegmentSource::File))
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(|e| Error::recorded(code::IMAGE_OPEN, format!("{}: EWF: {e}", path.display())))?;
+            ewf::EwfReader::open_from_sources(sources)
+        }
+        policy => {
+            if let Some(policy) = policy { (policy.path_only)(1); }
+            ewf::EwfReader::open(path)
+        }
+    }.map_err(|e| Error::recorded(code::IMAGE_OPEN, format!("{}: EWF: {e}", path.display())))
 }
 
 /// Opens an image of any supported kind.
@@ -489,7 +538,7 @@ pub fn open_image(path: &Path) -> Result<Image> {
     let (reader, size, segments): (Box<dyn ReadSeek>, u64, Vec<PathBuf>) = match kind {
         ImageKind::Ewf => {
             let segs = ewf_segments(path);
-            let r = ewf::EwfReader::open(path).map_err(|e| Error::recorded(code::IMAGE_OPEN, format!("{}: EWF: {e}", path.display())))?;
+            let r = ewf_reader(path, &segs)?;
             let size = r.total_size();
             if segs.len() > 1 {
                 diag::info(code::IMAGE_SEGMENTS_LISTED, format!("{}: {} segments", path.display(), segs.len()));
@@ -497,7 +546,7 @@ pub fn open_image(path: &Path) -> Result<Image> {
             (Box::new(r), size, segs)
         }
         ImageKind::Raw => {
-            let f = File::open(path).map_err(|e| Error::recorded(code::IMAGE_OPEN, format!("{}: {e}", path.display())))?;
+            let f = open_file(path).map_err(|e| Error::recorded(code::IMAGE_OPEN, format!("{}: {e}", path.display())))?;
             (Box::new(f), meta.len(), vec![path.to_path_buf()])
         }
         ImageKind::SplitRaw => {
@@ -724,12 +773,12 @@ mod tests {
     fn ewf_segment_listing_sorts_siblings() {
         let dir = std::env::temp_dir().join(format!("evidencefs-ewf-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for n in ["case.E03", "case.E01", "case.E02", "case.txt", "other.E01"] {
+        for n in ["case.E03", "case.E01", "case.E02", "case.EAA", "case.Ex01", "case.L01", "case.txt", "other.E01"] {
             std::fs::write(dir.join(n), b"x").unwrap();
         }
         let segs = ewf_segments(&dir.join("case.E01"));
         let names: Vec<String> = segs.iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect();
-        assert_eq!(names, vec!["case.E01", "case.E02", "case.E03"]);
+        assert_eq!(names, vec!["case.E01", "case.E02", "case.E03", "case.EAA"]);
         assert_eq!(ewf_segments(&dir.join("lonely.E01")), vec![dir.join("lonely.E01")]);
         std::fs::remove_dir_all(&dir).ok();
     }

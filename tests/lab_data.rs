@@ -699,20 +699,14 @@ fn server_triage_matches_user_and_service_profiles_separately() {
     }
 }
 
-/// The datavg case: a logical volume whose segments cross two disks. `/audit.log` (~335 MB)
-/// lives in an LV spanning PV0 (`..._9-flat.vmdk`, /dev/sdb) and PV1 (`..._15-flat.vmdk`,
-/// /dev/sde). Opening the two images together must read the file whole, with no EF603. Set
-/// EVIDENCEFS_LVM_PV0 / EVIDENCEFS_LVM_PV1 to override the paths.
+/// Read a large log across both PVs. Only use explicitly supplied lab images.
 #[test]
 #[ignore = "requires the datavg lab images (EVIDENCEFS_LVM_PV0/PV1)"]
 fn datavg_audit_log_reads_across_two_physical_volumes() {
     quiet();
-    let pv0 = std::env::var_os("EVIDENCEFS_LVM_PV0").map(std::path::PathBuf::from).unwrap_or_else(|| {
-        std::path::PathBuf::from(r"K:\CEN26-2244R-C\Data From Client\Snapshot_Completa\PTBCBWSP02_CYBER_extracted\PTBCBWSP02_CYBER\PTBCBWSP02_CYBER_9.vmdk")
-    });
-    let pv1 = std::env::var_os("EVIDENCEFS_LVM_PV1").map(std::path::PathBuf::from).unwrap_or_else(|| {
-        std::path::PathBuf::from(r"K:\CEN26-2244R-C\Data From Client\Snapshot_Completa\PTBCBWSP02_CYBER_extracted\PTBCBWSP02_CYBER\PTBCBWSP02_CYBER_15.vmdk")
-    });
+    let input = |key| std::path::PathBuf::from(std::env::var_os(key).expect("set EVIDENCEFS_LVM_PV0 and EVIDENCEFS_LVM_PV1"));
+    let pv0 = input("EVIDENCEFS_LVM_PV0");
+    let pv1 = input("EVIDENCEFS_LVM_PV1");
     assert!(pv0.exists(), "missing PV0 image at {}", pv0.display());
     assert!(pv1.exists(), "missing PV1 image at {}", pv1.display());
 

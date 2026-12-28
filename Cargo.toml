@@ -13,10 +13,10 @@ readme = "README.md"
 [dependencies]
 ewf = "0.4"
 ntfs = "0.4"
-ext4-view = { version = "1", features = ["std"] }
+# Local 1.0.0 with the unwritten extent fix. See vendor/ext4-view/PATCH.md.
+ext4-view = { path = "vendor/ext4-view", features = ["std"] }
 rust-fs-xfs = { version = "0.14", default-features = false }
 rust-fs-core = { version = "0.3", default-features = false }
-lvm2 = "0.0.3"
 vshadow = "0.2"
 flate2 = "1"
 # zstd-compressed clusters of QCOW2 images (already built for zip)

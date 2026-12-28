@@ -180,6 +180,16 @@ impl std::fmt::Debug for Evidence {
 impl Evidence {
     /// Opens anything: an image, a folder, an archive, a file.
     pub fn open(path: &Path, opts: &OpenOptions) -> Result<Self> {
+        Self::open_inner(path, opts, None)
+    }
+
+    /// Open an individual disk in a previously indexed acquisition. Ordinary
+    /// volumes stay with this disk; LVs mount once, on their designated owner.
+    pub fn open_in_set(path: &Path, opts: &OpenOptions, set: &crate::LvmSet) -> Result<Self> {
+        Self::open_inner(path, opts, Some(set))
+    }
+
+    fn open_inner(path: &Path, opts: &OpenOptions, set: Option<&crate::LvmSet>) -> Result<Self> {
         let meta = std::fs::metadata(path).map_err(|e| Error::recorded(code::EVIDENCE_NOT_FOUND, format!("{}: {e}", path.display())))?;
         let mut ev = Evidence { path: path.to_path_buf(), kind: EvidenceKind::Folder, image: None, volumes: Vec::new(), mounts: Vec::new(), triage: None, single_file: None, temp: None, extra_images: Vec::new() };
         if meta.is_dir() {
@@ -187,7 +197,7 @@ impl Evidence {
             let fs = fs::folder::FolderFs::open(path)?;
             ev.add_mount("folder", Box::new(fs), MountSource::Folder(path.to_path_buf()));
         } else if source::is_image_file(path) && !source::is_secondary_image_segment(path) || (archive::kind_by_extension(path).is_none() && (source::sniff_image(path).is_some() || source::sniff_raw(path))) {
-            ev.open_image(opts)?;
+            ev.open_image(opts, set)?;
         } else if source::is_secondary_image_segment(path) && source::sniff_image(path).is_none() && archive::kind_by_extension(path).is_none() {
             return Err(Error::recorded(source::code::IMAGE_SECONDARY_SEGMENT, path.display().to_string()));
         } else if let Some(kind) = archive::archive_kind(path) {
@@ -220,15 +230,46 @@ impl Evidence {
         self.mounts.push(m);
     }
 
-    fn open_image(&mut self, opts: &OpenOptions) -> Result<()> {
+    fn open_image(&mut self, opts: &OpenOptions, set: Option<&crate::LvmSet>) -> Result<()> {
         let image = source::open_image(&self.path)?;
         self.kind = EvidenceKind::Image(image.kind);
         let mut lvm_pvs: Vec<(source::SharedReader, String, Volume)> = Vec::new();
         let volumes = self.mount_image_volumes(&image, opts, &mut lvm_pvs);
-        self.mount_lvm_groups(lvm_pvs, opts);
+        if let Some(set) = set {
+            for (_, label, v) in lvm_pvs {
+                match set.member(&self.path, v.offset) {
+                    Some((vg, true)) => self.mount_group(vg, &v),
+                    Some((_, false)) => (),
+                    None => { diag::warn(volume::lvm::code::LVM_OPEN, format!("{label}: missing or ambiguous PV")); }
+                }
+            }
+        } else {
+            self.mount_lvm_groups(lvm_pvs, opts);
+        }
         self.volumes = volumes;
         self.image = Some(image);
         Ok(())
+    }
+
+    /// Open a single Linux MD or SNIA DDF array without activating it. Select
+    /// reconstruction explicitly. The virtual image retains every source path.
+    pub fn open_raid(paths: &[PathBuf], opts: &OpenOptions, policy: volume::raid::Policy) -> Result<Self> {
+        let array = volume::raid::open_members(paths, policy)?;
+        let first = paths.first().ok_or_else(|| Error::recorded(code::EVIDENCE_NOT_FOUND, "no members"))?;
+        let image = Image { path: first.clone(), kind: ImageKind::Raw, size: array.reader.len(), segments: paths.to_vec(), reader: array.reader };
+        let mut ev = Evidence { path: first.clone(), kind: EvidenceKind::Image(image.kind), image: None, volumes: Vec::new(), mounts: Vec::new(), triage: None, single_file: None, temp: None, extra_images: Vec::new() };
+        let mut pvs = Vec::new();
+        ev.volumes = ev.mount_image_volumes(&image, opts, &mut pvs);
+        ev.mount_lvm_groups(pvs, opts);
+        ev.image = Some(image);
+        ev.mount_cortex_online(opts);
+        ev.mount_nested_archives(opts);
+        ev.detect_triage();
+        ev.locate_roots(opts.root_search_depth);
+        if ev.mounts.is_empty() {
+            diag::warn(code::EVIDENCE_NO_MOUNTS, first.display().to_string());
+        }
+        Ok(ev)
     }
 
     /// Opens several disk images as one piece of evidence: every image's simple volumes are
@@ -336,26 +377,30 @@ impl Evidence {
         if lvm_pvs.is_empty() {
             return;
         }
-        let rep = lvm_pvs[0].2.clone();
-        let pvs: Vec<(source::SharedReader, String)> = lvm_pvs.into_iter().map(|(r, l, _)| (r, l)).collect();
+        let (pvs, volumes): (Vec<_>, Vec<_>) = lvm_pvs.into_iter().map(|(r, l, v)| ((r, l), v)).unzip();
         for vg in volume::lvm::VolumeGroup::assemble(pvs) {
-            for lv in vg.logical_volumes() {
-                let lv_label = lv.dir_name(rep.index);
-                let reader = vg.reader(lv);
-                let mounted: Result<Box<dyn FileSystem>> = match lv.kind {
-                    VolumeKind::Ext => fs::ext::ExtFs::open(reader, &lv_label).map(|f| Box::new(f) as Box<dyn FileSystem>),
-                    VolumeKind::Xfs => fs::xfs::XfsFs::open(reader, &lv_label).map(|f| Box::new(f) as Box<dyn FileSystem>),
-                    VolumeKind::Ntfs => fs::ntfs::NtfsFs::open(reader, &lv_label).map(|f| Box::new(f) as Box<dyn FileSystem>),
-                    other => {
-                        diag::info(volume::code::PART_FS_UNSUPPORTED, format!("{lv_label}: {}", other.label()));
-                        continue;
-                    }
-                };
-                match mounted {
-                    Ok(f) => self.add_mount(&lv_label, f, MountSource::LogicalVolume { volume: rep.clone(), lv: lv.clone() }),
-                    Err(e) => {
-                        diag::warn(code::EVIDENCE_VOLUME_SKIPPED, format!("{lv_label}: {e}"));
-                    }
+            let rep = &volumes[vg.source_indices()[0]];
+            self.mount_group(&vg, rep);
+        }
+    }
+
+    fn mount_group(&mut self, vg: &crate::VolumeGroup, rep: &Volume) {
+        for lv in vg.logical_volumes() {
+            let lv_label = lv.dir_name(rep.index);
+            let reader = vg.reader(lv);
+            let mounted: Result<Box<dyn FileSystem>> = match lv.kind {
+                VolumeKind::Ext => fs::ext::ExtFs::open(reader, &lv_label).map(|f| Box::new(f) as Box<dyn FileSystem>),
+                VolumeKind::Xfs => fs::xfs::XfsFs::open(reader, &lv_label).map(|f| Box::new(f) as Box<dyn FileSystem>),
+                VolumeKind::Ntfs => fs::ntfs::NtfsFs::open(reader, &lv_label).map(|f| Box::new(f) as Box<dyn FileSystem>),
+                other => {
+                    diag::info(volume::code::PART_FS_UNSUPPORTED, format!("{lv_label}: {}", other.label()));
+                    continue;
+                }
+            };
+            match mounted {
+                Ok(f) => self.add_mount(&lv_label, f, MountSource::LogicalVolume { volume: rep.clone(), lv: lv.clone() }),
+                Err(e) => {
+                    diag::warn(code::EVIDENCE_VOLUME_SKIPPED, format!("{lv_label}: {e}"));
                 }
             }
         }

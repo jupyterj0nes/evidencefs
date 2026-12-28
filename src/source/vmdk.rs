@@ -81,7 +81,7 @@ impl VmdkReader {
     pub fn open(path: &Path) -> Result<Self> {
         let shown = path.display().to_string();
         let base_dir = path.parent().unwrap_or(Path::new("."));
-        let mut file = File::open(path).map_err(|e| Error::recorded(code::VMDK_OPEN, format!("{shown}: {e}")))?;
+        let mut file = super::open_file(path).map_err(|e| Error::recorded(code::VMDK_OPEN, format!("{shown}: {e}")))?;
         let mut magic_buf = [0u8; 4];
         file.read_exact(&mut magic_buf).map_err(|e| Error::recorded(code::VMDK_READ_HEADER, format!("{shown}: {e}")))?;
         let magic = u32::from_le_bytes(magic_buf);
@@ -99,7 +99,7 @@ impl VmdkReader {
             Self::open_from_descriptor(&text, base_dir, &shown)
         } else {
             drop(file);
-            let file = File::open(path).map_err(|e| Error::recorded(code::VMDK_OPEN, format!("{shown}: {e}")))?;
+            let file = super::open_file(path).map_err(|e| Error::recorded(code::VMDK_OPEN, format!("{shown}: {e}")))?;
             let size = file.metadata().map(|m| m.len()).unwrap_or(0);
             diag::info(code::VMDK_RAW_FALLBACK, format!("{shown}: {size} bytes"));
             Ok(VmdkReader { extents: vec![Extent { data: ExtentData::Flat { file, file_offset: 0 }, size_bytes: size, path: path.to_path_buf() }], total_size: size, position: 0 })
@@ -124,7 +124,7 @@ impl VmdkReader {
 
     /// Declared virtual size without opening extents (descriptor files are about 1 KB).
     pub fn probe_size(path: &Path) -> Option<u64> {
-        let mut file = File::open(path).ok()?;
+        let mut file = super::open_file(path).ok()?;
         let mut magic_buf = [0u8; 4];
         file.read_exact(&mut magic_buf).ok()?;
         if u32::from_le_bytes(magic_buf) == SPARSE_MAGIC {
@@ -167,12 +167,12 @@ impl VmdkReader {
             let extent_path = base_dir.join(&parts.filename);
             let extent = match parts.extent_type.to_uppercase().as_str() {
                 "FLAT" | "VMFS" | "VMFSRAW" | "VMFSRDM" => {
-                    let f = match File::open(&extent_path) {
+                    let f = match super::open_file(&extent_path) {
                         Ok(f) => f,
                         Err(_) => {
                             // Incomplete SFTP uploads leave the data file as <name>.filepart.
                             let filepart = PathBuf::from(format!("{}.filepart", extent_path.display()));
-                            match File::open(&filepart) {
+                            match super::open_file(&filepart) {
                                 Ok(f) => {
                                     diag::warn(code::VMDK_EXTENT_FILEPART, format!("{shown}: {}", filepart.display()));
                                     f
@@ -198,7 +198,7 @@ impl VmdkReader {
 
     fn open_sparse_extent(path: &Path) -> Result<Extent> {
         let shown = path.display().to_string();
-        let mut file = File::open(path).map_err(|e| Error::recorded(code::VMDK_EXTENT_MISSING, format!("{shown}: {e}")))?;
+        let mut file = super::open_file(path).map_err(|e| Error::recorded(code::VMDK_EXTENT_MISSING, format!("{shown}: {e}")))?;
         file.seek(SeekFrom::Start(0)).map_err(|e| Error::recorded(code::VMDK_READ_HEADER, format!("{shown}: {e}")))?;
         let mut header = Self::read_sparse_header_at_current(&mut file, &shown)?;
 

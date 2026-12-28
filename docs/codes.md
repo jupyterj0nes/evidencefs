@@ -101,13 +101,43 @@ Every code evidencefs can record, with what it means and what to do about it. Th
 | `EF266_PART_SECTOR_4K` | the GPT header was found at offset 4096, so the disk uses 4 KB sectors; LBAs were converted with that size |
 | `EF300_LVM_OPEN` | the LVM2 metadata of the physical volume could not be parsed; the PV is damaged, or it is only one PV of a volume group that spans several disks |
 | `EF301_LVM_NO_LVS` | the volume group has no logical volumes; nothing to read |
-| `EF302_LVM_LV_UNREADABLE` | a logical volume could not be opened through the extent map; its segments are not on this physical volume or use a layout the lvm2 crate does not resolve |
-| `EF303_LVM_LAYOUT_UNSUPPORTED` | a logical volume segment is striped across several PVs, mirrored or thin; only linear segments (one stripe) are read, dump the LV from a live system for the rest |
+| `EF302_LVM_LV_UNREADABLE` | a logical volume could not be opened through the extent map; its segments are not on this physical volume or use an unsupported layout |
+| `EF303_LVM_LAYOUT_UNSUPPORTED` | an unsupported LVM target or geometry prevented a read. Supply a verified export of the mapped LV |
 | `EF304_LVM_LISTED` | the logical volumes of the volume group, with their sizes and what they hold |
 | `EF305_LVM_LV_READ` | a read inside a logical volume failed; the extent it maps to is beyond the image or unreadable |
 | `EF306_LVM_VG_ASSEMBLED` | a volume group was assembled from its physical volumes: the VG, how many PVs were found, and how many logical volumes are fully readable |
 | `EF307_LVM_VG_INCOMPLETE` | the volume group lists physical volumes that are not in the evidence; logical volumes whose extents all fall on the present PVs are read, the others name the missing disk and are not read; add the images of the missing PVs |
 | `EF308_LVM_VG_SEQNO_MISMATCH` | the physical volumes of the volume group carry metadata of different sequence numbers; the newest (highest seqno) was taken as the truth and the stale PV is named, it may have been imaged at a different time |
+| `EF320_RAID_HEADER` | no Linux MD v1 superblock was found at an expected location. Check the partition boundary and metadata version |
+| `EF321_RAID_VERSION` | the RAID metadata version is unsupported. Supply a verified logical export or explicit controller geometry |
+| `EF322_RAID_CHECKSUM` | an MD superblock checksum failed. Preserve the member and check the acquisition |
+| `EF323_RAID_FEATURE` | an MD feature requires additional state such as a bitmap, bad block log or journal. Do not ignore it |
+| `EF324_RAID_UNCLEAN` | a member needs resynchronization, recovery or a reshape. Supply a clean consistent capture |
+| `EF325_RAID_GEOMETRY` | the member count, chunk size or logical length is inconsistent with the RAID layout |
+| `EF326_RAID_BOUNDS` | a member data area is truncated, overlaps metadata or lies outside the image |
+| `EF327_RAID_ROLE` | the MD device number or slot assignment is invalid, spare, failed or ambiguous |
+| `EF328_RAID_IDENTITY` | array identities differ or a member identifier is invalid. Select a single acquisition |
+| `EF329_RAID_GENERATION` | MD event counters disagree. Do not mix generations |
+| `EF330_RAID_CONFLICT` | members of one array disagree about geometry or slot assignments |
+| `EF331_RAID_DUPLICATE` | the same slot or member was supplied twice |
+| `EF332_RAID_LAYOUT` | unsupported RAID level, parity rotation or mirror layout. Check the controller report |
+| `EF333_RAID_INCOMPLETE` | members are missing. Reconstruction requires explicit consent and enough independent members |
+| `EF334_RAID_REDUNDANCY` | missing slots exceed available redundancy or eliminate a complete mirror pair |
+| `EF335_RAID_MIRROR` | mirror copies disagree at the requested offset. Neither copy was chosen |
+| `EF336_RAID_PARITY` | data and available parity disagree. The row cannot be verified |
+| `EF337_RAID_READ` | a supplied RAID member could not be read. An I/O error is never replaced with zeros |
+| `EF338_RAID_RECOVERED` | a degraded read-only virtual array was assembled. Preserve the missing slots and verify the resulting image independently |
+| `EF339_RAID_ASSEMBLED` | a complete RAID virtual image was assembled from the selected members |
+| `EF340_RAID_AMBIGUOUS` | multiple RAID headers were found. Verify offsets and acquisition boundaries |
+| `EF341_RAID_CONTROLLER` | controller geometry was supplied explicitly. Confirm disk order, offsets, chunk size, length, parity and stripe layout independently |
+| `EF342_RAID_MANIFEST` | the controller manifest is invalid or incomplete. Use the documented byte units and zero-based slots |
+| `EF343_RAID_OUTPUT` | the derived image could not be written or published. Select an unused path and check free space |
+| `EF344_RAID_DIGEST` | the logical image differs from the reference SHA-256. No derived file was published |
+| `EF345_DDF_HEADER` | no supported SNIA DDF 1.2 anchor and primary header pair was found |
+| `EF346_DDF_CRC` | the DDF CRC or section signature is invalid. Check the original controller export |
+| `EF347_DDF_STATE` | a DDF member, configuration or virtual disk is inconsistent, foreign or initializing |
+| `EF348_DDF_MAPPING` | the DDF reference list, data offsets or physical disk identities disagree |
+| `EF349_DDF_LAYOUT` | unsupported DDF layout. This reader requires one simple initialized RAID 5 virtual disk |
 | `EF350_VSS_NONE` | the NTFS volume has no Volume Shadow Copy structures (no VSS catalog); there are no snapshots to read |
 | `EF351_VSS_CATALOG_DAMAGED` | the volume has a VSS header but its catalog could not be parsed; the snapshots were deleted, the catalog was overwritten, or the volume is truncated |
 | `EF352_VSS_STORE_INFO` | the metadata of one snapshot could not be read; that snapshot is skipped |

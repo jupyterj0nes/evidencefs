@@ -94,7 +94,7 @@ impl VhdReader {
     /// Opens a `.vhd`.
     pub fn open(path: &Path) -> Result<Self> {
         let shown = path.display().to_string();
-        let mut file = File::open(path).map_err(|e| Error::recorded(code::VHD_OPEN, format!("{shown}: {e}")))?;
+        let mut file = super::open_file(path).map_err(|e| Error::recorded(code::VHD_OPEN, format!("{shown}: {e}")))?;
         let len = file.metadata().map_err(|e| Error::recorded(code::VHD_OPEN, format!("{shown}: {e}")))?.len();
         if len < VHD_FOOTER as u64 {
             return Err(Error::recorded(code::VHD_TOO_SMALL, format!("{shown}: {len} bytes")));
@@ -287,7 +287,7 @@ impl VhdxReader {
     /// Opens a `.vhdx`.
     pub fn open(path: &Path) -> Result<Self> {
         let shown = path.display().to_string();
-        let mut file = File::open(path).map_err(|e| Error::recorded(code::VHDX_OPEN, format!("{shown}: {e}")))?;
+        let mut file = super::open_file(path).map_err(|e| Error::recorded(code::VHDX_OPEN, format!("{shown}: {e}")))?;
         let mut id = [0u8; 8];
         read_at(&mut file, 0, &mut id).map_err(|e| Error::recorded(code::VHDX_NOT, format!("{shown}: {e}")))?;
         if &id != b"vhdxfile" {

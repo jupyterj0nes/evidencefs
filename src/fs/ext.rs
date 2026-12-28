@@ -45,7 +45,7 @@ const SUPERBLOCK_AT: u64 = 1024;
 const SUPERBLOCK_LEN: usize = 1024;
 
 /// CRC-32C as ext4 keeps it: seeded with all ones, and not inverted at the end.
-fn crc32c_raw(data: &[u8]) -> u32 {
+pub(crate) fn crc32c_raw(data: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for b in data {
         crc ^= u32::from(*b);

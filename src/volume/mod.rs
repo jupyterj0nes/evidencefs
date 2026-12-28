@@ -4,6 +4,7 @@
 //! byte never decides alone.
 
 pub mod lvm;
+pub mod raid;
 pub mod vss;
 
 use crate::diag;

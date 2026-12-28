@@ -13,7 +13,8 @@
 //! | 150-199 | VMDK |
 //! | 200-249 | split raw, archives (zip, tar), folders as evidence |
 //! | 250-299 | partitions: MBR, GPT, signatures, encryption |
-//! | 300-349 | LVM |
+//! | 300-319 | LVM |
+//! | 320-349 | Linux MD and controller arrays |
 //! | 350-399 | Volume Shadow Copies |
 //! | 400-449 | NTFS (400-429 volume, 430-449 `$MFT` records and deleted files) |
 //! | 450-499 | ext2/3/4 (450-457 volume, 458-499 journal recovery) |
@@ -202,6 +203,7 @@ pub fn catalog() -> Vec<Code> {
     all.extend_from_slice(crate::archive::code::CODES);
     all.extend_from_slice(crate::volume::code::CODES);
     all.extend_from_slice(crate::volume::lvm::code::CODES);
+    all.extend_from_slice(crate::volume::raid::code::CODES);
     all.extend_from_slice(crate::volume::vss::code::CODES);
     all.extend_from_slice(crate::fs::ntfs::code::CODES);
     all.extend_from_slice(crate::fs::mft::code::CODES);

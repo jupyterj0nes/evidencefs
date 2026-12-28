@@ -1,25 +1,30 @@
-//! LVM2 volume groups. The logical volumes inside are read in place through the `lvm2`
-//! crate's extent map. A volume group may span several physical volumes (disks): the PVs
+//! LVM2 volume groups. Logical volumes use one extent map for the entire group.
+//! A volume group may span several physical volumes (disks). The PVs
 //! are assembled together ([`VolumeGroup`]) and each extent is read from the disk that
-//! holds it. Linear layouts are read; striped (more than one stripe), mirrored and thin
-//! layouts are reported, not read. An extent whose PV is not in the evidence is reported
-//! up front, naming the missing disk, instead of failing part-way through a read.
+//! holds it. Readers follow stripe, RAID and dm-thin mappings without activating LVs.
+//! The selected sources remain read-only. Missing members are reported up front.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
+use std::path::{Path, PathBuf};
 
 use crate::diag;
 use crate::error::{Error, Result};
 use crate::source::SharedReader;
 use crate::volume::{self, VolumeKind};
 
+pub mod meta;
+mod layout;
+mod thin;
+use layout::{Mapper, Problem};
+use super::raid::Policy;
+
 pub mod code {
     crate::codes! {
         LVM_OPEN = 300, "the LVM2 metadata of the physical volume could not be parsed; the PV is damaged, or it is only one PV of a volume group that spans several disks";
         LVM_NO_LVS = 301, "the volume group has no logical volumes; nothing to read";
-        LVM_LV_UNREADABLE = 302, "a logical volume could not be opened through the extent map; its segments are not on this physical volume or use a layout the lvm2 crate does not resolve";
-        LVM_LAYOUT_UNSUPPORTED = 303, "a logical volume segment is striped across several PVs, mirrored or thin; only linear segments (one stripe) are read, dump the LV from a live system for the rest";
+        LVM_LV_UNREADABLE = 302, "a logical volume could not be opened through the extent map; its segments are not on this physical volume or use an unsupported layout";
+        LVM_LAYOUT_UNSUPPORTED = 303, "an unsupported LVM target or geometry prevented a read. Supply a verified export of the mapped LV";
         LVM_LISTED = 304, "the logical volumes of the volume group, with their sizes and what they hold";
         LVM_LV_READ = 305, "a read inside a logical volume failed; the extent it maps to is beyond the image or unreadable";
         LVM_VG_ASSEMBLED = 306, "a volume group was assembled from its physical volumes: the VG, how many PVs were found, and how many logical volumes are fully readable";
@@ -53,12 +58,8 @@ fn sanitize(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect()
 }
 
-/// What the LVM parser takes on trust, checked: the label's offset to the physical volume
-/// header lies inside the label sector, the first metadata area lies inside the volume, and
-/// the metadata text it points at is of a size LVM writes (kilobytes to a few megabytes),
-/// not whatever the header says.
-fn label_is_sane(pv: &SharedReader) -> std::result::Result<(), String> {
-    const MAX_METADATA: u64 = 64 << 20;
+/// Bounded, non-overlapping physical data areas from the label.
+fn data_areas(pv: &SharedReader) -> std::result::Result<Vec<SharedReader>, String> {
     let le32 = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as usize;
     let le64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or([0; 8]));
     let label = pv.bytes_at(512, 512).ok_or("the label sector cannot be read")?;
@@ -73,160 +74,107 @@ fn label_is_sane(pv: &SharedReader) -> std::result::Result<(), String> {
         return Err(format!("the label points {pvh} bytes into its sector for the volume header"));
     }
     let mut at = pvh + 40;
+    let mut areas = Vec::new();
+    let mut end = 0;
     while at + 16 <= 512 && (le64(&label, at) != 0 || le64(&label, at + 8) != 0) {
+        let (offset, size) = (le64(&label, at), le64(&label, at + 8));
+        if offset < 1024 || offset < end || offset >= pv.len() {
+            return Err("invalid or overlapping PV data area".into());
+        }
+        let area = if size == 0 { pv.at(offset) } else { pv.view(offset, size) };
+        end = offset + area.len();
+        areas.push(area);
         at += 16;
     }
-    at += 16;
-    if at + 16 > 512 {
-        return Err("the volume header names no metadata area".to_string());
-    }
-    let (mda_offset, mda_size) = (le64(&label, at), le64(&label, at + 8));
-    if mda_offset == 0 || mda_size == 0 {
-        return Err("the volume header names no metadata area".to_string());
-    }
-    let mda = pv.bytes_at(mda_offset, 512).ok_or("the metadata area lies outside the volume")?;
-    // metadata area header: crc[4] magic[16] version[4] start[8] size[8], then locations
-    // (offset[8] size[8] crc[4] flags[4])… ended by a zero one
-    let mut loc = 40;
-    while loc + 24 <= 512 {
-        let (o, s) = (le64(&mda, loc), le64(&mda, loc + 8));
-        if o == 0 && s == 0 {
-            break;
-        }
-        if s > MAX_METADATA {
-            return Err(format!("the metadata is said to be {s} bytes long"));
-        }
-        loc += 24;
-    }
-    Ok(())
+    if areas.is_empty() { return Err("PV has no data area".into()); }
+    Ok(areas)
 }
 
-/// The committed VG metadata text of a PV (the record its first location descriptor points
-/// at), for the sequence number. Navigates the label and the metadata area header the same
-/// way [`label_is_sane`] does. None when the layout is not the expected one.
-fn pv_metadata_text(pv: &SharedReader) -> Option<String> {
-    const MAX_METADATA: u64 = 64 << 20;
-    let le32 = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as usize;
-    let le64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or([0; 8]));
-    let label = pv.bytes_at(512, 512)?;
-    if &label[..8] != b"LABELONE" {
-        return None;
-    }
-    let pvh = le32(&label, 20);
-    if !(32..=512 - 40 - 16).contains(&pvh) {
-        return None;
-    }
-    let mut at = pvh + 40;
-    while at + 16 <= 512 && (le64(&label, at) != 0 || le64(&label, at + 8) != 0) {
-        at += 16;
-    }
-    at += 16;
-    if at + 16 > 512 {
-        return None;
-    }
-    let mda_offset = le64(&label, at);
-    if mda_offset == 0 {
-        return None;
-    }
-    let mda = pv.bytes_at(mda_offset, 512)?;
-    // first location descriptor: offset[8] size[8] (relative to the metadata area start)
-    let o = le64(&mda, 40);
-    let s = le64(&mda, 48);
-    if s == 0 || s > MAX_METADATA {
-        return None;
-    }
-    let text = pv.bytes_at(mda_offset + o, s as usize)?;
-    Some(String::from_utf8_lossy(&text).into_owned())
-}
-
-/// The `seqno = N` of a VG metadata record (the sequence number LVM bumps on every change).
-fn parse_seqno(text: &str) -> Option<u64> {
-    for line in text.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("seqno") {
-            if let Some(v) = rest.trim_start().strip_prefix('=') {
-                let digits: String = v.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(n) = digits.parse::<u64>() {
-                    return Some(n);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// The UUID of the volume group a physical volume belongs to, read from its LVM2 metadata,
-/// or `None` if the view is not a parseable LVM physical volume. Cheap (label + metadata
-/// only): for grouping the PVs of a case by VG before [`VolumeGroup::assemble`].
+/// The UUID of the volume group to which the PV label belongs.
 pub fn vg_uuid_of(pv: &SharedReader) -> Option<String> {
-    if label_is_sane(pv).is_err() {
-        return None;
-    }
-    let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lvm2::Lvm2::open(pv.clone())));
-    match opened {
-        Ok(Ok(lvm)) => Some(lvm.vg_id().to_string()),
-        _ => None,
-    }
+    let mut reader = pv.clone();
+    let id = meta::read_pv_uuid(&mut reader, 0)?;
+    let group = meta::read_group(&mut reader, 0)?;
+    group.physical_volume(&id)?;
+    Some(group.id)
 }
 
-/// One linear segment of an LV: the run of logical extents and the PV (by name) it sits on.
-#[derive(Debug, Clone)]
-struct Seg {
-    /// First logical extent of the segment.
-    start_extent: u64,
-    /// One past the last logical extent.
-    end_extent: u64,
-    /// The physical volume the segment's single stripe is on (`None` if the metadata names none).
-    pv_name: Option<String>,
-    /// A linear run: `striped` with exactly one stripe. Anything else is not read here.
-    linear: bool,
-}
-
-/// The segments of an LV, as owned data, sorted by start extent.
-fn segments_of(lv: &lvm2::LV<'_>) -> Vec<Seg> {
-    let mut segs: Vec<Seg> = lv
-        .raw_metadata()
-        .segments
-        .0
-        .values()
-        .map(|s| Seg {
-            start_extent: s.start_extent,
-            end_extent: s.start_extent + s.extent_count,
-            pv_name: s.stripes.as_ref().map(|(pv, _)| pv.clone()),
-            linear: s.r#type == "striped" && s.stripe_count == Some(1),
-        })
-        .collect();
-    segs.sort_by_key(|s| s.start_extent);
-    segs
-}
-
-/// A parsed physical volume, kept with the reader over its disk.
 struct PvHandle {
-    lvm: Arc<lvm2::Lvm2>,
-    reader: SharedReader,
-    seqno: u64,
+    start: u64,
+    areas: Vec<SharedReader>,
 }
 
 /// A PV parsed during assembly, before its VG is built.
 struct Candidate {
-    pv_name: String,
-    vg_id: String,
-    vg_name: String,
-    extent_size: u64,
+    source: usize,
+    id: String,
+    meta: meta::Group,
     handle: PvHandle,
+}
+
+/// PV membership of one explicit selection. Only readers for LVM partitions
+/// are retained. The lexicographically first image and partition owns the LV
+/// traversal so parallel per-image consumers never emit a logical volume twice.
+#[derive(Default)]
+pub struct LvmSet {
+    members: HashMap<PathBuf, HashMap<u64, (Arc<VolumeGroup>, bool)>>,
+    paths: Vec<PathBuf>,
+}
+
+impl LvmSet {
+    /// Scan exactly the supplied paths. Invalid disks are still reported by
+    /// the regular image worker and cannot contribute any physical volumes.
+    pub fn scan<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Self {
+        let mut paths: Vec<_> = paths.into_iter().collect();
+        paths.sort();
+        paths.dedup();
+        let mut keys = Vec::new();
+        let mut pvs = Vec::new();
+        for path in paths {
+            let Ok(disk) = crate::source::open_image(path) else { continue };
+            for v in volume::list_volumes(&disk.reader) {
+                if v.kind == VolumeKind::Lvm {
+                    keys.push((path.to_owned(), v.offset));
+                    pvs.push((v.reader(&disk.reader), format!("{} @0x{:X}", path.display(), v.offset)));
+                }
+            }
+        }
+        let mut set = Self { paths: keys.iter().map(|(p, _)| p.clone()).collect(), ..Self::default() };
+        for vg in VolumeGroup::assemble(pvs) {
+            let vg = Arc::new(vg);
+            for (n, &index) in vg.source_indices().iter().enumerate() {
+                let (path, offset) = &keys[index];
+                set.members.entry(path.clone()).or_default().insert(*offset, (Arc::clone(&vg), n == 0));
+            }
+        }
+        set
+    }
+
+    /// The group at this image offset and whether this member owns traversal.
+    pub fn member(&self, path: &Path, offset: u64) -> Option<(&VolumeGroup, bool)> {
+        self.members.get(path)?.get(&offset).map(|(vg, first)| (vg.as_ref(), *first))
+    }
+
+    /// One path per disk in this group, in processing order.
+    pub fn paths(&self, path: &Path, offset: u64) -> Vec<&Path> {
+        let Some((vg, _)) = self.member(path, offset) else { return Vec::new() };
+        let mut paths: Vec<_> = vg.source_indices().iter().map(|&i| self.paths[i].as_path()).collect();
+        paths.dedup();
+        paths
+    }
 }
 
 /// A volume group assembled from one or more physical volumes (disks). Each logical volume
 /// is read across the PVs that hold its extents.
 pub struct VolumeGroup {
+    sources: Vec<usize>,
+    issues: HashMap<String, String>,
     vg_name: String,
     vg_id: String,
-    extent_size: u64,
     /// The physical volumes present in the evidence, by their name in the metadata.
     pvs: HashMap<String, PvHandle>,
     lvs: Vec<LogicalVolume>,
-    /// The segment map of each LV, by LV name.
-    lv_segments: HashMap<String, Vec<Seg>>,
+    readers: HashMap<String, SharedReader>,
 }
 
 impl VolumeGroup {
@@ -235,122 +183,145 @@ impl VolumeGroup {
     /// whose metadata cannot be parsed are reported and skipped. Returns one [`VolumeGroup`]
     /// per distinct VG (usually one).
     pub fn assemble(pvs: Vec<(SharedReader, String)>) -> Vec<VolumeGroup> {
+        Self::assemble_with_policy(pvs, Policy::Complete)
+    }
+
+    /// Explicitly allow a missing PV in a redundant, synchronized dm-raid
+    /// segment. Invalid or stale input is never silently treated as missing.
+    pub fn assemble_with_policy(pvs: Vec<(SharedReader, String)>, policy: Policy) -> Vec<VolumeGroup> {
         // Parse every candidate PV; a damaged one is reported and left out.
         let mut candidates: Vec<Candidate> = Vec::new();
-        for (reader, label) in pvs {
-            if let Err(why) = label_is_sane(&reader) {
-                diag::warn(code::LVM_OPEN, format!("{label}: {why}"));
-                continue;
-            }
-            let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lvm2::Lvm2::open(reader.clone())));
-            let lvm = match opened {
-                Ok(Ok(lvm)) => lvm,
-                Ok(Err(e)) => {
-                    diag::warn(code::LVM_OPEN, format!("{label}: {e:?}"));
-                    continue;
-                }
-                Err(_) => {
-                    diag::warn(code::LVM_OPEN, format!("{label}: the LVM metadata is damaged (its parser gave up)"));
+        for (source, (reader, label)) in pvs.into_iter().enumerate() {
+            let areas = match data_areas(&reader) {
+                Ok(areas) => areas,
+                Err(why) => {
+                    diag::warn(code::LVM_OPEN, format!("{label}: {why}"));
+                    if policy == Policy::Reconstruct { return Vec::new(); }
                     continue;
                 }
             };
-            let seqno = pv_metadata_text(&reader).as_deref().and_then(parse_seqno).unwrap_or(0);
-            candidates.push(Candidate {
-                pv_name: lvm.pv_name().to_string(),
-                vg_id: lvm.vg_id().to_string(),
-                vg_name: lvm.vg_name().to_string(),
-                extent_size: lvm.extent_size(),
-                handle: PvHandle { lvm: Arc::new(lvm), reader, seqno },
-            });
+            let mut reader = reader;
+            let Some(id) = meta::read_pv_uuid(&mut reader, 0) else {
+                diag::warn(code::LVM_OPEN, format!("{label}: invalid physical volume identifier"));
+                if policy == Policy::Reconstruct { return Vec::new(); }
+                continue;
+            };
+            let Some(meta) = meta::read_group(&mut reader, 0).filter(|m| m.physical_volume(&id).is_some()) else {
+                diag::warn(code::LVM_OPEN, format!("{label}: no readable group metadata for PV {id}"));
+                if policy == Policy::Reconstruct { return Vec::new(); }
+                continue;
+            };
+            candidates.push(Candidate { source, id, meta, handle: PvHandle { start: areas[0].base_offset() - reader.base_offset(), areas } });
         }
         // Group the candidates by VG id, keeping their order stable.
         let mut order: Vec<String> = Vec::new();
         let mut groups: HashMap<String, Vec<Candidate>> = HashMap::new();
         for c in candidates {
-            if !groups.contains_key(&c.vg_id) {
-                order.push(c.vg_id.clone());
+            if !groups.contains_key(&c.meta.id) {
+                order.push(c.meta.id.clone());
             }
-            groups.entry(c.vg_id.clone()).or_default().push(c);
+            groups.entry(c.meta.id.clone()).or_default().push(c);
         }
-        order.into_iter().filter_map(|id| Self::build(groups.remove(&id).unwrap_or_default())).collect()
+        order.into_iter().filter_map(|id| Self::build(groups.remove(&id).unwrap_or_default(), policy)).collect()
     }
 
     /// Builds one volume group from the candidate PVs of a single VG.
-    fn build(mut group: Vec<Candidate>) -> Option<VolumeGroup> {
+    fn build(mut group: Vec<Candidate>, policy: Policy) -> Option<VolumeGroup> {
         if group.is_empty() {
             return None;
         }
-        let vg_name = group[0].vg_name.clone();
-        let vg_id = group[0].vg_id.clone();
-        let extent_size = group[0].extent_size;
-        if extent_size == 0 {
-            diag::warn(code::LVM_OPEN, format!("{vg_name}: the metadata gives an extent size of zero"));
+        let sources = group.iter().map(|c| c.source).collect();
+        group.sort_by_key(|c| std::cmp::Reverse(c.meta.seqno));
+        let reference = &group[0].meta;
+        let vg_name = reference.name.clone();
+        let vg_id = reference.id.clone();
+        let Some(extent_size) = reference.extent_sectors.checked_mul(512).filter(|&n| n != 0) else {
+            diag::warn(code::LVM_OPEN, format!("{vg_name}: invalid extent size"));
+            return None;
+        };
+        let newest = reference.seqno;
+        if group.iter().any(|c| c.meta.seqno == newest && &c.meta != reference) {
+            diag::warn(code::LVM_OPEN, format!("{vg_name}: conflicting volume maps at seqno {newest}"));
             return None;
         }
-        // The newest metadata (highest seqno) is the truth; a PV behind it is named.
-        group.sort_by(|a, b| b.handle.seqno.cmp(&a.handle.seqno));
-        let newest = group[0].handle.seqno;
-        let stale: Vec<String> = group.iter().filter(|c| c.handle.seqno != newest).map(|c| format!("{} (seqno {})", c.pv_name, c.handle.seqno)).collect();
+        let stale: Vec<_> = group.iter().filter(|c| c.meta.seqno != newest)
+            .map(|c| format!("{} (seqno {})", c.id, c.meta.seqno)).collect();
         if !stale.is_empty() {
             diag::warn(code::LVM_VG_SEQNO_MISMATCH, format!("{vg_name}: newest seqno {newest}; stale: {}", stale.join(", ")));
         }
-        let reference = Arc::clone(&group[0].handle.lvm);
-        let present: Vec<String> = group.iter().map(|c| c.pv_name.clone()).collect();
-        let pvs: HashMap<String, PvHandle> = group.into_iter().map(|c| (c.pv_name, c.handle)).collect();
-
-        // The LVs come from the reference (newest) PV's metadata, identical on every PV of a
-        // consistent VG. Each LV's segment map drives both reading and the readability report.
-        let mut lvs: Vec<LogicalVolume> = Vec::new();
-        let mut lv_segments: HashMap<String, Vec<Seg>> = HashMap::new();
-        let mut incomplete: Vec<String> = Vec::new();
-        for lv in reference.lvs() {
-            let name = lv.name().to_string();
-            let segs = segments_of(&lv);
-            let size = segs.iter().map(|s| s.end_extent).max().unwrap_or(0) * extent_size;
-            // Which segments can be read, and which name a PV not in the evidence.
-            let mut missing: Vec<String> = Vec::new();
-            for s in &segs {
-                if !s.linear {
-                    diag::warn(code::LVM_LAYOUT_UNSUPPORTED, format!("{vg_name}/{name}: extents {}..{} are not a linear segment", s.start_extent, s.end_extent));
-                    continue;
-                }
-                match &s.pv_name {
-                    Some(pv) if !pvs.contains_key(pv) => missing.push(format!("extents {}..{} need PV {pv}", s.start_extent, s.end_extent)),
-                    None => missing.push(format!("extents {}..{} name no PV", s.start_extent, s.end_extent)),
-                    _ => {}
-                }
+        if policy == Policy::Reconstruct && !stale.is_empty() { return None; }
+        // Never join by a stale alias. A replacement disk can reuse the same pvN.
+        let reference = reference.clone();
+        let mut present = Vec::new();
+        let mut pvs = HashMap::new();
+        for c in group {
+            let Some(pv) = reference.physical_volume(&c.id) else {
+                diag::warn(code::LVM_OPEN, format!("{vg_name}: PV {} is absent from seqno {newest}", c.id));
+                if policy == Policy::Reconstruct { return None; }
+                continue;
+            };
+            if pv.pe_start.checked_mul(512) != Some(c.handle.start) {
+                diag::warn(code::LVM_OPEN, format!("{vg_name}: {} data area disagrees with pe_start", pv.name));
+                if policy == Policy::Reconstruct { return None; }
+                continue;
             }
-            if !missing.is_empty() {
-                incomplete.push(format!("{name}: {}", missing.join("; ")));
+            if pvs.insert(pv.name.clone(), c.handle).is_some() {
+                diag::warn(code::LVM_OPEN, format!("{vg_name}: ambiguous duplicate PV {}, select a single acquisition", pv.name));
+                return None;
             }
-            lv_segments.insert(name.clone(), segs);
-            lvs.push(LogicalVolume { vg: vg_name.clone(), name, size, kind: VolumeKind::Unknown });
+            present.push(pv.name.as_str());
         }
-        lvs.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut issues = HashMap::new();
 
-        let vg = VolumeGroup { vg_name: vg_name.clone(), vg_id, extent_size, pvs, lvs, lv_segments };
-
-        // Sniff each readable LV's file system by reading its first sectors through the
-        // assembled reader (so an LV whose superblock is on another PV is still identified).
-        let mut lvs = vg.lvs;
-        for lv in &mut lvs {
-            if incomplete.iter().any(|m| m.starts_with(&format!("{}:", lv.name))) {
-                continue; // a gap near the front would misidentify it
+        let mut mapper = Mapper::new(&reference, extent_size, &pvs, policy);
+        let mut lvs = Vec::new();
+        let mut readers = HashMap::new();
+        for lv in reference.lvs.iter().filter(|lv| lv.visible) {
+            // Pools supply data and metadata for user-facing LVs. Never parse
+            // pool blocks as a filesystem or emit a second copy of snapshots.
+            if lv.segments.iter().any(|s| s.kind == "thin-pool") {continue;}
+            let name = lv.name.clone();
+            let Some(size) = lv.segments.last().and_then(|s| s.start.checked_add(s.count)).and_then(|n| n.checked_mul(extent_size)) else {
+                diag::warn(code::LVM_LAYOUT_UNSUPPORTED, format!("{vg_name}/{name}: empty or oversized extent map"));
+                continue;
+            };
+            let (reader,problem) = match mapper.volume(&name) {
+                Ok((reader,problem)) => (Some(reader),problem),
+                Err(problem) => (None,Some(problem)),
+            };
+            let mut kind = VolumeKind::Unknown;
+            if let Some(problem) = problem {
+                let (code,reason) = match problem {
+                    Problem::Missing(s) => (code::LVM_VG_INCOMPLETE,s),
+                    Problem::Invalid(s) => (code::LVM_LV_UNREADABLE,s),
+                    Problem::Layout(s) => (code::LVM_LAYOUT_UNSUPPORTED,s),
+                };
+                diag::warn(code, format!("{vg_name}/{name}: {reason}"));
+                issues.insert(name.clone(),reason);
+            } else if let Some(view) = &reader {
+                kind = volume::sniff(view,0);
             }
-            let reader = Self::lv_reader(&vg.pvs, &vg.lv_segments, vg.extent_size, &lv.name, lv.size);
-            lv.kind = volume::sniff(&reader, 0);
+            if let Some(view) = reader {readers.insert(name.clone(),view);}
+            lvs.push(LogicalVolume {vg:vg_name.clone(),name,size,kind});
         }
-        let vg = VolumeGroup { lvs, ..vg };
-
+        lvs.sort_by(|a,b| a.name.cmp(&b.name));
+        let vg = VolumeGroup {sources,issues,vg_name:vg_name.clone(),vg_id,pvs,lvs,readers};
         if vg.lvs.is_empty() {
             diag::warn(code::LVM_NO_LVS, vg_name);
         } else {
             diag::info(code::LVM_VG_ASSEMBLED, format!("{}: {} PV(s) [{}], {} LV(s): {}", vg.vg_name, present.len(), present.join(", "), vg.lvs.len(), vg.lvs.iter().map(|l| format!("{} {} ({})", l.label(), l.kind.label(), crate::volume::human_size(l.size))).collect::<Vec<_>>().join(", ")));
         }
-        if !incomplete.is_empty() {
-            diag::warn(code::LVM_VG_INCOMPLETE, format!("{}: {}", vg.vg_name, incomplete.join(" | ")));
-        }
         Some(vg)
+    }
+
+    /// Indices into the input of `assemble` in original order, independent of metadata freshness.
+    pub fn source_indices(&self) -> &[usize] {
+        &self.sources
+    }
+
+    /// Why the complete LV cannot be mounted. Partial reads still work for present extents.
+    pub fn unreadable_reason(&self, lv: &LogicalVolume) -> Option<&str> {
+        self.issues.get(&lv.name).map(String::as_str)
     }
 
     /// The volume group's name.
@@ -375,79 +346,13 @@ impl VolumeGroup {
 
     /// A reader over one logical volume, reading each extent from the PV that holds it.
     pub fn reader(&self, lv: &LogicalVolume) -> SharedReader {
-        Self::lv_reader(&self.pvs, &self.lv_segments, self.extent_size, &lv.name, lv.size)
-    }
-
-    fn lv_reader(pvs: &HashMap<String, PvHandle>, lv_segments: &HashMap<String, Vec<Seg>>, extent_size: u64, name: &str, size: u64) -> SharedReader {
-        let handles = pvs.iter().map(|(k, v)| (k.clone(), (Arc::clone(&v.lvm), v.reader.clone()))).collect();
-        let r = MultiLvReader { pvs: handles, segs: lv_segments.get(name).cloned().unwrap_or_default(), name: name.to_string(), extent_size, size, pos: 0 };
-        SharedReader::with_len(Box::new(r), size)
+        self.readers.get(&lv.name).cloned().unwrap_or_else(|| SharedReader::from_bytes(Vec::new()))
     }
 }
 
 impl std::fmt::Debug for VolumeGroup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "VolumeGroup(vg {}, {} PVs, {} LVs)", self.vg_name, self.pvs.len(), self.lvs.len())
-    }
-}
-
-/// A linear logical volume read across the physical volumes of its group: every access finds
-/// the segment the position falls in, picks the PV that holds it, and reads through the
-/// `lvm2` crate's extent map of that PV (which applies that PV's own data-area offset).
-struct MultiLvReader {
-    pvs: HashMap<String, (Arc<lvm2::Lvm2>, SharedReader)>,
-    segs: Vec<Seg>,
-    name: String,
-    extent_size: u64,
-    size: u64,
-    pos: u64,
-}
-
-impl Read for MultiLvReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.pos >= self.size || buf.is_empty() {
-            return Ok(0);
-        }
-        let extent = self.pos / self.extent_size;
-        let Some(seg) = self.segs.iter().find(|s| extent >= s.start_extent && extent < s.end_extent) else {
-            diag::warn(code::LVM_LV_READ, format!("{}: no segment maps extent {extent}", self.name));
-            return Err(io::Error::other(format!("no segment maps extent {extent} of {}", self.name)));
-        };
-        if !seg.linear {
-            diag::warn(code::LVM_LAYOUT_UNSUPPORTED, format!("{}: extent {extent} is in a non-linear segment", self.name));
-            return Err(io::Error::other(format!("{}: a non-linear segment is not read", self.name)));
-        }
-        let seg_end = seg.end_extent * self.extent_size;
-        let want = buf.len().min((self.size - self.pos) as usize).min((seg_end - self.pos) as usize);
-        let pv_name = seg.pv_name.clone();
-        match pv_name.as_ref().and_then(|pv| self.pvs.get(pv)) {
-            Some((lvm, reader)) => {
-                let mut open = lvm.open_lv_by_name(&self.name, reader.clone()).ok_or_else(|| {
-                    diag::warn(code::LVM_LV_UNREADABLE, self.name.clone());
-                    io::Error::other(format!("LV {} vanished", self.name))
-                })?;
-                open.seek(SeekFrom::Start(self.pos))?;
-                let n = open.read(&mut buf[..want])?;
-                self.pos += n as u64;
-                Ok(n)
-            }
-            None => {
-                let pv = pv_name.unwrap_or_else(|| "?".to_string());
-                diag::warn(code::LVM_VG_INCOMPLETE, format!("{}: extent {extent} needs PV {pv}, not in the evidence", self.name));
-                Err(io::Error::other(format!("{}: extent {extent} is on PV {pv}, which is not in the evidence", self.name)))
-            }
-        }
-    }
-}
-
-impl Seek for MultiLvReader {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.pos = match pos {
-            SeekFrom::Start(p) => p,
-            SeekFrom::Current(d) => self.pos.checked_add_signed(d).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before start"))?,
-            SeekFrom::End(d) => self.size.checked_add_signed(d).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before start"))?,
-        };
-        Ok(self.pos)
     }
 }
 
@@ -461,10 +366,7 @@ pub struct PhysicalVolume {
 impl PhysicalVolume {
     /// Parses the LVM2 metadata of the volume `pv` (a partition or whole-disk view).
     pub fn open(pv: SharedReader, label: &str) -> Result<Self> {
-        // The LVM parser trusts the label: an offset past its sector makes it panic, and it
-        // reads as much metadata as the header claims. Both are checked before assembling, so
-        // a bad label is this volume's error, not a silent skip.
-        label_is_sane(&pv).map_err(|why| Error::recorded(code::LVM_OPEN, format!("{label}: {why}")))?;
+        data_areas(&pv).map_err(|why| Error::recorded(code::LVM_OPEN, format!("{label}: {why}")))?;
         VolumeGroup::assemble(vec![(pv, label.to_string())])
             .into_iter()
             .next()
@@ -518,9 +420,10 @@ mod tests {
 
     #[test]
     fn seqno_is_read_from_metadata_text() {
-        assert_eq!(parse_seqno("vg {\nid = \"x\"\nseqno = 7\n}"), Some(7));
-        assert_eq!(parse_seqno("seqno=42\n"), Some(42));
-        assert_eq!(parse_seqno("no number here"), None);
+        let (a, b) = ids();
+        let text = fixture_metadata(&a, &b).replace("seqno = 1", "seqno=42");
+        assert_eq!(meta::group_of_text(&text).unwrap().seqno, 42);
+        assert!(meta::group_of_text("no number here").is_none());
     }
 
     // --- Synthetic LVM2 fixtures: a VG `tvg` of two PVs and a linear LV `lvcross` whose two
@@ -639,6 +542,97 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_groups_keep_their_own_sources_and_use_the_latest_name() {
+        let (a, b) = ids();
+        let meta = fixture_metadata(&a, &b);
+        let pv = |id: &str, text: &str| (SharedReader::from_bytes(mk_pv(id.as_bytes().try_into().unwrap(), text, &[0; 1024])), "test".into());
+        let next = meta.replace("seqno = 1", "seqno = 2").replacen("tvg {", "renamed {", 1);
+        let other = meta.replace("tvg000", "xyz000");
+        let vgs = VolumeGroup::assemble(vec![pv(&a, &meta), pv(&a, &other), pv(&b, &next)]);
+        assert_eq!(vgs.len(), 2);
+        assert_eq!(vgs[0].vg_name(), "renamed");
+        assert_eq!(vgs[0].source_indices(), &[0, 2]);
+        assert_eq!(vgs[1].source_indices(), &[1]);
+        assert!(VolumeGroup::assemble(vec![pv(&a, &meta), pv(&a, &meta)]).is_empty());
+    }
+
+    #[test]
+    fn use_latest_extent_map_even_when_reading_the_stale_disk() {
+        let (a, b) = ids();
+        let old = fixture_metadata(&a, &b);
+        let current = old.replace("seqno = 1", "seqno = 2").replace("[\"pv0\", 0]", "[\"pv0\", 1]");
+        let pv = |id: &str, text: &str, data: &[u8]| (SharedReader::from_bytes(mk_pv(id.as_bytes().try_into().unwrap(), text, data)), "v".into());
+        let mut disk = vec![0x44; 512];
+        disk.extend_from_slice(&[0x55; 1024]);
+        let groups = VolumeGroup::assemble(vec![pv(&a, &old, &disk), pv(&b, &current, &[0x66; 1024])]);
+        let vg = &groups[0];
+        let lv = &vg.logical_volumes()[0];
+        assert_eq!(vg.reader(lv).bytes_at(0, 1), Some(vec![0x55]));
+        assert_eq!(vg.reader(lv).bytes_at(1023, 2), Some(vec![0x55, 0x66]));
+    }
+
+    #[test]
+    fn the_newest_alias_must_never_substitute_a_different_pv_uuid() {
+        let (a, b) = ids();
+        let old = fixture_metadata(&a, &b);
+        let replacement = "Z".repeat(32);
+        let new = fixture_metadata(&replacement, &b).replace("seqno = 1", "seqno = 2");
+        let pv = |id: &str, text: &str| (SharedReader::from_bytes(mk_pv(id.as_bytes().try_into().unwrap(), text, &[0x44; 1024])), "test".into());
+        let groups = VolumeGroup::assemble(vec![pv(&a, &old), pv(&b, &new)]);
+        let vg = &groups[0];
+        let lv = &vg.logical_volumes()[0];
+        assert!(vg.reader(lv).bytes_at(0, 1).is_none());
+        assert!(vg.unreadable_reason(lv).unwrap().contains("pv0"));
+    }
+
+    #[test]
+    fn conflicting_latest_maps_are_rejected_in_either_order() {
+        let (a, b) = ids();
+        let first = fixture_metadata(&a, &b);
+        let other = first.replace("[\"pv0\", 0]", "[\"pv0\", 1]");
+        let pv = |id: &str, text: &str| (SharedReader::from_bytes(mk_pv(id.as_bytes().try_into().unwrap(), text, &[0; 1024])), "test".into());
+        assert!(VolumeGroup::assemble(vec![pv(&a, &first), pv(&b, &other)]).is_empty());
+        assert!(VolumeGroup::assemble(vec![pv(&b, &other), pv(&a, &first)]).is_empty());
+    }
+
+    #[test]
+    fn a_striped_neighbour_does_not_hide_the_linear_volume() {
+        let (a, b) = ids();
+        let text = fixture_metadata(&a, &b).replace("lvcross {", r#"
+          fast {
+            status = ["READ", "VISIBLE"]
+            segment1 {
+              start_extent = 0
+              extent_count = 2
+              type = "striped"
+              stripe_count = 2
+              stripes = ["pv0", 3, "pv1", 3]
+            }
+          }
+          lvcross {"#);
+        let pv = |id: &str| (SharedReader::from_bytes(mk_pv(id.as_bytes().try_into().unwrap(), &text, &[0x34; 1024])), "test".into());
+        let groups = VolumeGroup::assemble(vec![pv(&a), pv(&b)]);
+        let vg = &groups[0];
+        let lvs = vg.logical_volumes();
+        assert_eq!(lvs.len(), 2);
+        assert!(vg.unreadable_reason(&lvs[0]).is_some());
+        assert!(vg.unreadable_reason(&lvs[1]).is_none());
+        assert_eq!(vg.reader(&lvs[1]).bytes_at(1023, 2), Some(vec![0x34; 2]));
+    }
+
+    #[test]
+    fn physical_extents_outside_the_supplied_image_are_not_mounted() {
+        let (a, b) = ids();
+        let text = fixture_metadata(&a, &b).replace("[\"pv1\", 0]", "[\"pv1\", 7]");
+        let pv = |id: &str| (SharedReader::from_bytes(mk_pv(id.as_bytes().try_into().unwrap(), &text, &[0; 1024])), "test".into());
+        let groups = VolumeGroup::assemble(vec![pv(&a), pv(&b)]);
+        let vg = &groups[0];
+        let lv = &vg.logical_volumes()[0];
+        assert!(vg.unreadable_reason(lv).unwrap().contains("exceed"));
+        assert!(vg.reader(lv).bytes_at(1536, 1).is_none());
+    }
+
+    #[test]
     fn an_lv_whose_extents_cross_two_pvs_reads_whole() {
         crate::diag::set_quiet(true);
         crate::diag::drain();
@@ -654,6 +648,8 @@ mod tests {
         let vg = &vgs[0];
         assert_eq!(vg.vg_name(), "tvg");
         let lv = vg.logical_volumes().iter().find(|l| l.name == "lvcross").expect("lvcross is listed");
+        assert_eq!(vg.source_indices(), &[0, 1]);
+        assert_eq!(vg.unreadable_reason(lv), None);
         assert_eq!(lv.size, 2048, "four 512-byte extents");
         let r = vg.reader(lv);
         let got = r.bytes_at(0, 2048).expect("the whole LV reads across the PV boundary");
@@ -676,6 +672,7 @@ mod tests {
         let vg = &vgs[0];
         assert!(crate::diag::has(code::LVM_VG_INCOMPLETE), "the missing PV is reported up front");
         let lv = vg.logical_volumes().iter().find(|l| l.name == "lvcross").expect("still listed");
+        assert!(vg.unreadable_reason(lv).unwrap().contains("pv1"));
         let r = vg.reader(lv);
         assert_eq!(r.bytes_at(0, 1024).expect("the present half reads"), pat[..1024], "extents on pv0 read");
         assert!(r.bytes_at(0, 2048).is_none(), "the extents on the missing pv1 do not read");
