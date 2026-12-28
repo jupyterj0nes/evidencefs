@@ -306,3 +306,13 @@ Every code evidencefs can record, with what it means and what to do about it. Th
 | `EF862_CARVE_UNSUPPORTED_SOURCE` | carving needs an image, a volume or a single file; a folder or an archive has no unallocated space to scan |
 | `EF863_CARVE_KIND_UNKNOWN` | a carve kind name was not recognised; the known kinds are hive, evtx, prefetch, lnk, sqlite, pe, pdf, zip, jpeg, png |
 | `EF864_CARVE_READ` | reading a carved item back failed part-way; the bytes read so far are kept |
+| `EF870_ORIGIN_VERSION` | unsupported source attribution version. Use a reader compatible with this export |
+| `EF871_ORIGIN_FIELDS` | the source attribution is truncated. Preserve the original CSV and reprocess the acquisition |
+| `EF872_ORIGIN_ESCAPE` | invalid source field escape or encoding. This row cannot be assigned a verified location |
+| `EF873_ORIGIN_ID` | missing or invalid acquisition ID. Use the ID of the actual case evidence |
+| `EF874_ORIGIN_IMAGE` | source image identifier is empty or oversized. Check the original acquisition |
+| `EF875_ORIGIN_PARTITION` | partition offset is missing or malformed. Check the image mapping before attributing this event |
+| `EF876_ORIGIN_VOLUME` | invalid volume name in the source field. Check the acquisition inventory |
+| `EF877_ORIGIN_SNAPSHOT` | the snapshot identifier is malformed. Verify the store or thin origin against the volume metadata |
+| `EF878_ORIGIN_AMBIGUOUS` | two different file systems share a staging location. Attribution has been withheld |
+| `EF879_ORIGIN_REGISTRY` | the staged source index is unavailable. Reprocess the affected acquisition |

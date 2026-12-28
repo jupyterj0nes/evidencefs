@@ -274,7 +274,7 @@ pub fn extract_tree(fs: &dyn FileSystem, root: &str, dest: &Path, opts: &Extract
         stats.errors += 1;
         return stats;
     }
-    let root_norm = crate::fs::normalize(root);
+    let root_norm = crate::fs::normalize_for(fs.kind(), root);
     let mut entries: Vec<Entry> = Vec::new();
     let walked = walk(fs, &root_norm, &opts.walk, &mut |e| {
         entries.push(e.clone());

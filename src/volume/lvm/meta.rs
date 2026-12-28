@@ -207,6 +207,8 @@ pub struct Segment {
     pub chunk_size: u64,
     pub device_id: Option<u64>,
     pub external_origin: bool,
+    /// Original LV named in this generation of thin snapshot metadata.
+    pub origin: Option<String>,
     /// Where a `striped` segment lies: physical volume and first extent, one per stripe.
     /// For a `mirror`: its legs, each a logical volume and the extent it starts at there.
     pub areas: Vec<(String, u64)>,
@@ -317,6 +319,7 @@ pub fn group_of_text(text: &str) -> Option<Group> {
                 chunk_size: seg.number("chunk_size").unwrap_or(0),
                 device_id: seg.number("device_id"),
                 external_origin: seg.get("external_origin").is_some(),
+                origin: seg.text("origin").map(str::to_owned),
                 areas: if kind == "mirror" { pairs(seg.list("mirrors")) } else { pairs(seg.list("stripes")) },
                 images,
                 pool: seg.text("thin_pool").map(|s| s.to_string()),

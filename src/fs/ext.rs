@@ -13,7 +13,7 @@ use ext4_view::{Ext4, Ext4Error};
 use crate::diag;
 use crate::error::{Error, Result};
 use crate::fs::extjournal::{self, RecoveredFile, RecoveredKind, Recovery};
-use crate::fs::{code as fscode, deleted_path, is_deleted_root, join, normalize, parse_deleted, Entry, EntryKind, FileSystem, FsKind, Progress, Sink, DELETED_DIR};
+use crate::fs::{code as fscode, deleted_path_normalized, join, normalize_posix, parse_deleted_normalized, Entry, EntryKind, FileSystem, FsKind, Progress, Sink, DELETED_DIR};
 use crate::source::SharedReader;
 use crate::time::{Timestamp, Timestamps};
 
@@ -175,7 +175,7 @@ impl ExtFs {
     }
 
     fn recovered_entry(&self, f: &RecoveredFile) -> Entry {
-        let mut e = Entry::new(&deleted_path(&f.id, &f.path), EntryKind::File);
+        let mut e = Entry::posix(&deleted_path_normalized(&f.id, &normalize_posix(&f.path)), EntryKind::File);
         e.id = f.ino as u64;
         e.size = f.size;
         e.times = Timestamps { created: f.crtime.map(|t| Timestamp::from_unix(t as i64, 0)), modified: (f.mtime != 0).then(|| Timestamp::from_unix(f.mtime as i64, 0)), accessed: None, changed: None };
@@ -203,7 +203,7 @@ impl ExtFs {
         } else {
             EntryKind::Other
         };
-        let mut e = Entry::new(path, kind);
+        let mut e = Entry::posix(path, kind);
         e.size = if kind == EntryKind::File { meta.len() } else { 0 };
         e.times = Timestamps { created: meta.created().map(ts), modified: Some(ts(meta.modified())), accessed: Some(ts(meta.accessed())), changed: None };
         if kind == EntryKind::Symlink {
@@ -237,29 +237,29 @@ impl FileSystem for ExtFs {
     }
 
     fn metadata(&self, path: &str) -> Result<Entry> {
-        if is_deleted_root(path) {
-            let mut e = Entry::new(&format!("/{DELETED_DIR}"), EntryKind::Dir);
+        let norm = normalize_posix(path);
+        if norm.trim_start_matches('/').eq_ignore_ascii_case(DELETED_DIR) {
+            let mut e = Entry::posix(&format!("/{DELETED_DIR}"), EntryKind::Dir);
             e.deleted = true;
             return Ok(e);
         }
-        if let Some((id, _)) = parse_deleted(path) {
+        if let Some((id, _)) = parse_deleted_normalized(&norm) {
             let rec = self.recovery(None)?;
             return Ok(self.recovered_entry(self.find_recovered(&rec, &id, path)?));
         }
-        let norm = normalize(path);
         let meta = self.fs.symlink_metadata(norm.as_str()).map_err(|e| map_err(e, path))?;
         Ok(self.entry_of(&norm, &meta))
     }
 
     fn read_dir(&self, path: &str) -> Result<Vec<Entry>> {
-        if is_deleted_root(path) {
+        let norm = normalize_posix(path);
+        if norm.trim_start_matches('/').eq_ignore_ascii_case(DELETED_DIR) {
             return self.deleted(None);
         }
-        if parse_deleted(path).is_some() {
+        if parse_deleted_normalized(&norm).is_some() {
             self.metadata(path)?;
             return Err(Error::new(fscode::FS_NOT_A_DIR, path.to_string()));
         }
-        let norm = normalize(path);
         let rd = self.fs.read_dir(norm.as_str()).map_err(|e| match e {
             Ext4Error::NotADirectory => Error::new(fscode::FS_NOT_A_DIR, path.to_string()),
             Ext4Error::NotFound => Error::new(fscode::FS_NOT_FOUND, path.to_string()),
@@ -296,7 +296,7 @@ impl FileSystem for ExtFs {
                         Ok(t) if t.is_regular_file() => EntryKind::File,
                         _ => EntryKind::Other,
                     };
-                    out.push(Entry::new(&child, kind));
+                    out.push(Entry::posix(&child, kind));
                 }
             }
         }
@@ -305,10 +305,11 @@ impl FileSystem for ExtFs {
     }
 
     fn copy_to(&self, path: &str, stream: Option<&str>, sink: Sink<'_>, progress: Option<Progress<'_>>) -> Result<u64> {
+        let norm = normalize_posix(path);
         if stream.is_some_and(|s| !s.is_empty()) {
             return Err(Error::new(fscode::FS_STREAM_NOT_FOUND, path.to_string()));
         }
-        if let Some((id, _)) = parse_deleted(path) {
+        if let Some((id, _)) = parse_deleted_normalized(&norm) {
             let rec = self.recovery(None)?;
             let f = self.find_recovered(&rec, &id, path)?;
             if !f.recoverable {
@@ -316,7 +317,6 @@ impl FileSystem for ExtFs {
             }
             return extjournal::stream(self.reader.clone(), f, sink, progress);
         }
-        let norm = normalize(path);
         let meta = self.fs.symlink_metadata(norm.as_str()).map_err(|e| map_err(e, path))?;
         if meta.is_symlink() {
             return Err(Error::new(fscode::FS_SYMLINK_NOT_FOLLOWED, path.to_string()));

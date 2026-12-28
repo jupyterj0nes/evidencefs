@@ -177,7 +177,36 @@ impl std::fmt::Debug for Evidence {
     }
 }
 
+pub(crate) fn image_input(path: &Path) -> bool {
+    source::is_image_file(path) && !source::is_secondary_image_segment(path) || (archive::kind_by_extension(path).is_none() && (source::sniff_image(path).is_some() || source::sniff_raw(path)))
+}
+
 impl Evidence {
+    /// Resolve the reader that supplied an artifact. Nested archives inherit
+    /// their physical mount. An ambiguous parent cannot establish a location.
+    pub fn origin_prefix(&self, index: usize) -> Option<std::sync::Arc<str>> {
+        use crate::provenance::{acquisition, Location};
+        let id = acquisition()?;
+        let mut mount = self.mounts.get(index)?;
+        for _ in 0..self.mounts.len() {
+            let location = match &mount.source {
+                MountSource::LogicalVolume { lv, .. } => Location::logical(lv),
+                MountSource::Volume(v) if self.extra_images.is_empty() => Location::partition(&self.path, v.offset, None),
+                MountSource::Snapshot { volume, snapshot } if self.extra_images.is_empty() =>
+                    Location::partition(&self.path, volume.offset, Some(snapshot.index)),
+                MountSource::Nested { parent, .. } => {
+                    let mut parents = self.mounts.iter().filter(|m| &m.label == parent);
+                    mount = parents.next()?;
+                    if parents.next().is_some() { return None; }
+                    continue;
+                }
+                _ => return None,
+            };
+            return Some(location.prefix(id).into());
+        }
+        None
+    }
+
     /// Opens anything: an image, a folder, an archive, a file.
     pub fn open(path: &Path, opts: &OpenOptions) -> Result<Self> {
         Self::open_inner(path, opts, None)
@@ -196,7 +225,7 @@ impl Evidence {
             ev.kind = EvidenceKind::Folder;
             let fs = fs::folder::FolderFs::open(path)?;
             ev.add_mount("folder", Box::new(fs), MountSource::Folder(path.to_path_buf()));
-        } else if source::is_image_file(path) && !source::is_secondary_image_segment(path) || (archive::kind_by_extension(path).is_none() && (source::sniff_image(path).is_some() || source::sniff_raw(path))) {
+        } else if image_input(path) {
             ev.open_image(opts, set)?;
         } else if source::is_secondary_image_segment(path) && source::sniff_image(path).is_none() && archive::kind_by_extension(path).is_none() {
             return Err(Error::recorded(source::code::IMAGE_SECONDARY_SEGMENT, path.display().to_string()));
@@ -255,8 +284,13 @@ impl Evidence {
     /// reconstruction explicitly. The virtual image retains every source path.
     pub fn open_raid(paths: &[PathBuf], opts: &OpenOptions, policy: volume::raid::Policy) -> Result<Self> {
         let array = volume::raid::open_members(paths, policy)?;
+        Self::open_logical(paths, array.reader, opts)
+    }
+
+    /// Mount a read-only logical view with its ordered acquisition sources.
+    pub fn open_logical(paths: &[PathBuf], reader: source::SharedReader, opts: &OpenOptions) -> Result<Self> {
         let first = paths.first().ok_or_else(|| Error::recorded(code::EVIDENCE_NOT_FOUND, "no members"))?;
-        let image = Image { path: first.clone(), kind: ImageKind::Raw, size: array.reader.len(), segments: paths.to_vec(), reader: array.reader };
+        let image = Image { path: first.clone(), kind: ImageKind::Raw, size: reader.len(), segments: paths.to_vec(), reader };
         let mut ev = Evidence { path: first.clone(), kind: EvidenceKind::Image(image.kind), image: None, volumes: Vec::new(), mounts: Vec::new(), triage: None, single_file: None, temp: None, extra_images: Vec::new() };
         let mut pvs = Vec::new();
         ev.volumes = ev.mount_image_volumes(&image, opts, &mut pvs);
@@ -292,7 +326,15 @@ impl Evidence {
             if i == 0 {
                 ev.kind = EvidenceKind::Image(image.kind);
             }
+            let start = ev.mounts.len();
             let volumes = ev.mount_image_volumes(&image, opts, &mut lvm_pvs);
+            // Keep simple partitions and their VSS mounts distinct across members.
+            // Logical volumes are added only after the complete group is assembled.
+            if i > 0 {
+                for mount in &mut ev.mounts[start..] {
+                    mount.label = format!("disk_{i}_{}", mount.label);
+                }
+            }
             if i == 0 {
                 ev.volumes = volumes;
             }
@@ -474,7 +516,7 @@ impl Evidence {
     /// named by the `host_name` column of those tables.
     fn mount_cortex_online(&mut self, opts: &OpenOptions) {
         use fs::cortexfs::{self, CortexOnlineFs};
-        if !matches!(self.kind, EvidenceKind::Archive(ArchiveKind::Zip)) || self.mounts.is_empty() {
+        if !matches!(self.kind, EvidenceKind::Folder | EvidenceKind::Archive(ArchiveKind::Zip)) || self.mounts.is_empty() {
             return;
         }
         // one folder per collector at the top: its table, or its files in a zip
@@ -545,7 +587,12 @@ impl Evidence {
             return;
         }
         if let Ok(host) = CortexOnlineFs::open(&label, collectors, &mtimes) {
-            self.add_mount("cortex_host", Box::new(host), MountSource::Archive { path: self.path.clone(), kind: ArchiveKind::Zip });
+            let source = if matches!(self.kind, EvidenceKind::Folder) {
+                MountSource::Folder(self.path.clone())
+            } else {
+                MountSource::Archive { path: self.path.clone(), kind: ArchiveKind::Zip }
+            };
+            self.add_mount("cortex_host", Box::new(host), source);
         }
     }
 
@@ -768,6 +815,12 @@ impl Evidence {
         }
         diag::info(code::EVIDENCE_DELETED_LISTED, format!("{asked} mount(s), {} entries", out.len()));
         out
+    }
+
+    /// A multi-image view has no single physical byte stream. Select a volume
+    /// or a bounded image before doing byte-addressed work.
+    pub fn is_multi_image(&self) -> bool {
+        !self.extra_images.is_empty()
     }
 
     /// The bytes a carve scan reads: the whole image, or the single file given as
@@ -1008,6 +1061,15 @@ mod cortex_online_tests {
         // the tables are still read from the zip itself
         assert!(ev.mounts[0].fs.read_to_string("/uname/uname.csv", 1 << 20).unwrap().contains("Linux"));
 
+        // An extracted package must expose the same virtual paths and listing times.
+        let unpacked = dir.path().join("unpacked");
+        zip::ZipArchive::new(std::fs::File::open(&zip).unwrap()).unwrap().extract(&unpacked).unwrap();
+        let folder = Evidence::open(&unpacked, &OpenOptions::default()).unwrap();
+        assert_eq!(folder.hostname(), ev.hostname());
+        assert_eq!(folder.mounts.iter().map(|m| m.label.as_str()).collect::<Vec<_>>(), ["folder", "cortex_host"]);
+        let rebuilt = &folder.mounts[1].fs;
+        assert_eq!(rebuilt.read("/etc/cron.d/backup", None, 1 << 20).unwrap(), host.read("/etc/cron.d/backup", None, 1 << 20).unwrap());
+        assert_eq!(rebuilt.metadata("/etc/cron.d/backup").unwrap().times.modified, host.metadata("/etc/cron.d/backup").unwrap().times.modified);
         // a package of tables only is known for what it is and has no host tree
         let only = package(&inner, &[("uname/uname.csv", "host_name,sysname\ndb02,Linux\n"), ("mount/m.csv", "a\n"), ("netstat/n.csv", "a\n"), ("env/e.csv", "a\n"), ("lsof/l.csv", "a\n")], &[]);
         let ev = Evidence::open(&only, &OpenOptions::default()).unwrap();

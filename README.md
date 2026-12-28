@@ -80,6 +80,13 @@ Use `Evidence::open_raid` for direct access or `cargo run --release --bin eviden
 
 Pass the complete set of disk images from one acquisition to `Evidence::open_images`. Workers that process one disk at a time can share an `LvmSet::scan` and call `Evidence::open_in_set` for each path. The first member in sorted path order owns the LV pass. The other members still contribute their ordinary partitions.
 
+For a selection containing both images and other inputs, construct
+`LvmSet::for_inputs` once. Skip a path only when `set.companion(path)` is
+true. This identifies a PV-only disk whose logical volumes another reader
+already owns. Call `set.open_item(path, &opts)` for the other paths. That
+preserves the regular folder, archive and single-file readers. The set
+retains the physical readers for the lifetime of the selection.
+
 A linear LV can span several physical volumes. The reader groups physical volumes by VG UUID and uses the segment map with the highest metadata sequence number for every disk. `EF308` identifies stale copies. `EF307` names missing or truncated extents. Affected LVs are left unmounted. Each PV label UUID must match the selected generation, even if a replacement disk reused an alias such as `pv0`. Duplicate PVs and conflicting maps with the same highest sequence number stop assembly. Other complete LVs in the group remain readable.
 
 The read-only mapper was checked against Linux device-mapper on nine ext4 volumes. It handles linear segments across PVs, LVM striping, RAID 0, RAID 1, RAID 5 left-symmetric, RAID 6 zero-restart, RAID 10 near pairs, and dm-thin v2 including internal snapshots. Mirrors must agree on every read. Only unmapped thin chunks are zero-filled. Missing backing devices, invalid metadata and I/O errors cannot substitute for an unmapped chunk.
@@ -90,9 +97,37 @@ The [local ext4-view correction](vendor/ext4-view/PATCH.md) keeps unwritten exte
 
 `volume::lvm::meta` provides the shared LVM2 metadata parser. Consumers with additional recovery logic can inspect PV identities, the committed group generation and segment types without maintaining another parser.
 
+## Timeline origins
+
+For one processor invocation per acquisition, the parent can set
+`EVIDENCEFS_ACQUISITION` to the evidence ID. A standalone invocation without it
+keeps the existing CSV format and source text. The parent must set this before
+starting the process. The child reads it once.
+
+Use `provenance::Location::partition` with the byte offset and optional VSS
+catalog index, or `Location::logical` with the LV returned by the reader. A thin
+snapshot identifies its parent from the recorded LVM origin. The group UUID
+identifies the image set. Keep the member paths and offsets in the case inventory.
+`Location::tag` prefixes a native source string. `Origin::parse` returns the
+metadata and original source, `Ok(None)` for a legacy field, or an EF code for
+unreadable metadata. Treat CSV values as labels. They never authorize file access.
+
+For staged artifacts, `provenance::bind` associates the source with a private
+staging path in memory. `lookup` uses the closest binding and withholds a
+conflicting one. Bind the actual copied file for overlapping Linux mount points.
+Use separate staging roots for separate extractions.
+
+For direct readers, `Evidence::origin_prefix(mount_index)` supplies a shared
+prefix for the mounted filesystem. Nested archives inherit an unambiguous
+parent. With no acquisition or no known device the result is `None`.
+Use `provenance::view_key` to keep matching events from distinct tagged
+views apart during deduplication. Use `Origin::parse` to validate fields.
+Linux ext and XFS paths preserve literal backslashes in filenames, including
+the escape sequences recorded by systemd.
+
 ## Diagnostics
 
-Every failure, skip and decision carries a stable code `EF###_NAME` with a help text that says what it means and what to do; [docs/codes.md](docs/codes.md) lists all of them by range (images 000-199, archives 200-249, partitions 250-299, LVM 300-349, VSS 350-399, NTFS 400-449 with `$MFT` records and deleted files at 430-449, ext 450-499 with journal recovery at 458-499, XFS 500-519, ISO 9660 520-523, folders and zips 550-599, walking 600-649, extraction 650-699, triage 700-749, time 750-799, FAT 800-819 and exFAT 820-849, carving 850-899). Codes are recorded in a per-thread sink (`diag::drain()`, `diag::has(code)`), echoed to stderr unless `diag::set_quiet(true)`, and the tools print them with `--codes` / `--explain`.
+Every failure, skip and decision carries a stable code `EF###_NAME` with a help text that says what it means and what to do; [docs/codes.md](docs/codes.md) lists all of them by range (images 000-199, archives 200-249, partitions 250-299, LVM 300-349, VSS 350-399, NTFS 400-449 with `$MFT` records and deleted files at 430-449, ext 450-499 with journal recovery at 458-499, XFS 500-519, ISO 9660 520-523, folders and zips 550-599, walking 600-649, extraction 650-699, triage 700-749, time 750-799, FAT 800-819 and exFAT 820-849, carving 850-869, timeline origins 870-879). Codes are recorded in a per-thread sink (`diag::drain()`, `diag::has(code)`), echoed to stderr unless `diag::set_quiet(true)`, and the tools print them with `--codes` / `--explain`.
 
 ## Tests
 

@@ -8,7 +8,7 @@ use fs_xfs::Filesystem;
 
 use crate::diag;
 use crate::error::{Error, Result};
-use crate::fs::{code as fscode, join, normalize, Entry, EntryKind, FileSystem, FsKind, Progress, Sink};
+use crate::fs::{code as fscode, join, normalize_posix, Entry, EntryKind, FileSystem, FsKind, Progress, Sink};
 use crate::source::SharedReader;
 use crate::time::{Timestamp, Timestamps};
 
@@ -67,7 +67,7 @@ impl XfsFs {
     }
 
     fn lookup(&self, path: &str) -> Result<(Inode, Vec<u8>)> {
-        let norm = normalize(path);
+        let norm = normalize_posix(path);
         let inode = self.fs.lookup_path(&norm).map_err(|e| if is_not_found(&e) { Error::new(fscode::FS_NOT_FOUND, path.to_string()) } else { Error::recorded(code::XFS_LOOKUP, format!("{path}: {e:?}")) })?;
         self.fs.read_inode_raw(inode.ino).map_err(|e| Error::recorded(code::XFS_INODE, format!("{path}: {e:?}")))
     }
@@ -82,7 +82,7 @@ impl XfsFs {
         } else {
             EntryKind::Other
         };
-        let mut e = Entry::new(path, kind);
+        let mut e = Entry::posix(path, kind);
         e.id = inode.ino;
         e.size = if kind == EntryKind::File { inode.size } else { 0 };
         e.times = Timestamps { created: ts(inode.crtime), modified: ts(inode.mtime), accessed: ts(inode.atime), changed: ts(inode.ctime) };
@@ -109,11 +109,11 @@ impl FileSystem for XfsFs {
 
     fn metadata(&self, path: &str) -> Result<Entry> {
         let (inode, raw) = self.lookup(path)?;
-        Ok(self.entry_of(&normalize(path), &inode, &raw))
+        Ok(self.entry_of(&normalize_posix(path), &inode, &raw))
     }
 
     fn read_dir(&self, path: &str) -> Result<Vec<Entry>> {
-        let norm = normalize(path);
+        let norm = normalize_posix(path);
         let (inode, raw) = self.lookup(path)?;
         if !inode.is_dir() {
             return Err(Error::new(fscode::FS_NOT_A_DIR, path.to_string()));
@@ -143,7 +143,7 @@ impl FileSystem for XfsFs {
                         Some(fs_xfs::inode::FileType::Regular) => EntryKind::File,
                         _ => EntryKind::Other,
                     };
-                    let mut e = Entry::new(&child, kind);
+                    let mut e = Entry::posix(&child, kind);
                     e.id = d.ino;
                     out.push(e);
                 }

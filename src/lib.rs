@@ -31,6 +31,8 @@ pub mod error;
 pub mod evidence;
 pub mod extract;
 pub mod fs;
+pub mod logical;
+pub mod provenance;
 pub mod source;
 pub mod time;
 pub mod triage;

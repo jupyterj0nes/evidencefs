@@ -132,7 +132,14 @@ pub struct Entry {
 impl Entry {
     /// A bare entry; callers fill the rest.
     pub fn new(path: &str, kind: EntryKind) -> Self {
-        let path = normalize(path);
+        Self::from_normalized(normalize(path), kind)
+    }
+
+    fn posix(path: &str, kind: EntryKind) -> Self {
+        Self::from_normalized(normalize_posix(path), kind)
+    }
+
+    fn from_normalized(path: String, kind: EntryKind) -> Self {
         let name = path.rsplit('/').next().unwrap_or("").to_string();
         Entry { path, name, kind, size: 0, times: Timestamps::default(), id: 0, streams: Vec::new(), link_target: None, deleted: false, recoverable: false, deleted_at: None }
     }
@@ -268,7 +275,10 @@ pub const DELETED_DIR: &str = "$DELETED";
 
 /// Builds the path of a deleted entry: `/$DELETED/<id><original path>`.
 pub fn deleted_path(id: &str, original: &str) -> String {
-    let orig = normalize(original);
+    deleted_path_normalized(id, &normalize(original))
+}
+
+fn deleted_path_normalized(id: &str, orig: &str) -> String {
     if orig == "/" {
         format!("/{DELETED_DIR}/{id}")
     } else {
@@ -278,8 +288,11 @@ pub fn deleted_path(id: &str, original: &str) -> String {
 
 /// Splits a `$DELETED` path into `(id, original path)`; `None` for any other path.
 pub fn parse_deleted(path: &str) -> Option<(String, String)> {
-    let norm = normalize(path);
-    let parts = components(&norm);
+    parse_deleted_normalized(&normalize(path))
+}
+
+fn parse_deleted_normalized(path: &str) -> Option<(String, String)> {
+    let parts = components(path);
     if parts.len() < 2 || !parts[0].eq_ignore_ascii_case(DELETED_DIR) {
         return None;
     }
@@ -297,9 +310,20 @@ pub fn is_deleted_root(path: &str) -> bool {
 /// `/`-separated, leading `/`, no trailing `/` (except the root), `.` and empty components
 /// dropped, `..` resolved against the path itself (never above the root).
 pub fn normalize(path: &str) -> String {
+    normalize_posix(&path.replace('\\', "/"))
+}
+
+pub(crate) fn normalize_for(kind: FsKind, path: &str) -> String {
+    match kind {
+        FsKind::Ext | FsKind::Xfs => normalize_posix(path),
+        _ => normalize(path),
+    }
+}
+
+// Backslashes are filename bytes on Linux, e.g. systemd's literal \x2d.
+fn normalize_posix(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
-    let unified = path.replace('\\', "/");
-    for c in unified.split('/') {
+    for c in path.split('/') {
         match c {
             "" | "." => {}
             ".." => {
@@ -494,7 +518,7 @@ impl WalkStats {
 /// called for every entry (the root itself excluded).
 pub fn walk(fs: &dyn FileSystem, root: &str, opts: &WalkOptions, f: &mut dyn FnMut(&Entry) -> WalkStep) -> WalkStats {
     let mut stats = WalkStats::default();
-    let root = normalize(root);
+    let root = normalize_for(fs.kind(), root);
     walk_dir(fs, &root, 0, opts, f, &mut stats);
     stats
 }
@@ -640,6 +664,22 @@ pub fn find(fs: &dyn FileSystem, root: &str, globs: &[Glob], opts: &WalkOptions)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn posix_entries_keep_literal_systemd_escapes() {
+        let file = r"snap-google\x2dcloud\x2dcli-533.mount";
+        let path = format!("/etc/systemd/system/{file}");
+        let e = Entry::posix(&path, EntryKind::File);
+        assert_eq!(e.name, file);
+        assert_eq!(e.parent().unwrap(), "/etc/systemd/system");
+        for kind in [FsKind::Ext, FsKind::Xfs] {
+            assert_eq!(normalize_for(kind, &format!("/var/../{file}")), format!("/{file}"));
+            assert_eq!(normalize_for(kind, &e.path), path);
+        }
+        let deleted = deleted_path_normalized("42", &e.path);
+        assert_eq!(parse_deleted_normalized(&deleted).unwrap().1, path);
+        assert_eq!(normalize_for(FsKind::Ntfs, r"\Windows\System32"), "/Windows/System32");
+    }
 
     #[test]
     fn normalize_paths() {

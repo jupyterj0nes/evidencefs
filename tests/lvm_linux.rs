@@ -137,3 +137,82 @@ fn all_nonempty_disk_selections_expose_exactly_the_complete_volumes() {
         evidencefs::diag::drain();
     }
 }
+
+#[test]
+fn ordinary_inputs_never_become_lvm_companions() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("unrelated.raw");
+    std::fs::write(&raw, [0; 4096]).unwrap();
+    let missing = dir.path().join("missing.vmdk");
+    let paths = [raw.as_path(), missing.as_path(), dir.path()];
+    let set = evidencefs::LvmSet::for_inputs(paths);
+    for p in paths {
+        assert!(!set.companion(p));
+        assert!(set.member(p, 0).is_none());
+    }
+    assert!(set.open_item(dir.path(), &Default::default()).is_ok());
+    assert!(set.open_item(&missing, &Default::default()).is_err());
+}
+
+#[test]
+#[ignore = "set EVIDENCEFS_LVM_LAB to the Linux fixture directory"]
+fn processors_open_each_logical_filesystem_once_in_either_input_order() {
+    use evidencefs::{LvmSet, MountSource};
+    let dir = PathBuf::from(std::env::var_os("EVIDENCEFS_LVM_LAB").unwrap());
+    let mut paths: Vec<_> = (0..5).map(|i| dir.join(format!("pv{i}.raw"))).collect();
+    for _ in 0..2 {
+        paths.reverse();
+        let set = LvmSet::for_inputs(paths.iter().map(|p| p.as_path()));
+        let mut seen = std::collections::BTreeSet::new();
+        assert_eq!(paths.iter().filter(|p| set.companion(p)).count(), 4);
+        for p in paths.iter().filter(|p| !set.companion(p)) {
+            assert_eq!(set.paths(p, 0).len(), 5);
+            let ev = set.open_item(p, &Default::default()).unwrap();
+            for mount in ev.mounts {
+                if let MountSource::LogicalVolume { lv, .. } = mount.source {
+                    assert!(seen.insert(lv.name));
+                }
+            }
+        }
+        assert_eq!(seen.len(), 9);
+        assert!(seen.contains("frozen") && seen.contains("sparse"));
+    }
+}
+
+#[test]
+#[ignore = "set EVIDENCEFS_LINUX_VMDK to a local copy of the RangeForge Linux VMDK"]
+fn systemd_literal_escapes_survive_listing_metadata_and_read() {
+    let path = PathBuf::from(std::env::var_os("EVIDENCEFS_LINUX_VMDK").unwrap());
+    let ev = evidencefs::Evidence::open(&path, &Default::default()).unwrap();
+    let mount = ev
+        .mounts
+        .iter()
+        .find(|m| {
+            m.fs.kind() == evidencefs::FsKind::Ext && m.fs.metadata("/etc/systemd/system").is_ok()
+        })
+        .unwrap();
+    for (dir, file) in [
+        (
+            "/etc/systemd/system",
+            r"snap-google\x2dcloud\x2dcli-533.mount",
+        ),
+        (
+            "/usr/lib/systemd/system",
+            r"system-systemd\x2dcryptsetup.slice",
+        ),
+    ] {
+        let entry = mount
+            .fs
+            .read_dir(dir)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == file)
+            .unwrap();
+        assert_eq!(entry.path, format!("{dir}/{file}"));
+        let metadata = mount.fs.metadata(&entry.path).unwrap();
+        assert_eq!(entry.id, metadata.id);
+        let bytes = mount.fs.read(&entry.path, None, 1 << 20).unwrap();
+        assert!(!bytes.is_empty());
+        assert_eq!(bytes.len() as u64, entry.size);
+    }
+}

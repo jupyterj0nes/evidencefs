@@ -25,7 +25,8 @@
 //! | 700-749 | triage packages |
 //! | 750-799 | timestamps and decoding |
 //! | 800-849 | FAT12/16/32 (800-819) and exFAT (820-849) |
-//! | 850-899 | carving: signatures found in unallocated space, memory dumps, any bytes |
+//! | 850-869 | carving: signatures found in unallocated space, memory dumps, any bytes |
+//! | 870-879 | timeline provenance |
 //!
 //! The sink is per thread: a worker records into its own while it reads a piece of
 //! evidence, drains it when done and hands the list back, so tests and tools see the
@@ -117,9 +118,25 @@ impl fmt::Display for Diagnostic {
 
 thread_local! {
     static SINK: RefCell<Vec<Diagnostic>> = const { RefCell::new(Vec::new()) };
+    static PROBING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 static QUIET: AtomicBool = AtomicBool::new(false);
 static VERBOSE: AtomicBool = AtomicBool::new(false);
+
+/// Run a speculative metadata check without reporting provisional results as
+/// findings. The caller handles the returned error. Other threads keep their
+/// own diagnostics, including during nested checks or unwinding.
+pub fn probe<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool, Vec<Diagnostic>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROBING.with(|p| p.set(self.0));
+            SINK.with(|s| *s.borrow_mut() = std::mem::take(&mut self.1));
+        }
+    }
+    let _restore = Restore(PROBING.with(|p| p.replace(true)), drain());
+    f()
+}
 
 /// Stop echoing diagnostics to stderr (the sink still collects everything).
 pub fn set_quiet(quiet: bool) {
@@ -144,7 +161,7 @@ pub fn is_verbose() -> bool {
 /// Records a diagnostic in this thread's sink and echoes it when allowed.
 pub fn record(code: Code, severity: Severity, message: impl Into<String>) -> Diagnostic {
     let d = Diagnostic { code, severity, message: message.into() };
-    if !is_quiet() {
+    if !is_quiet() && !PROBING.with(|p| p.get()) {
         match severity {
             Severity::Error => eprintln!("[ERROR] {d}"),
             Severity::Warning => eprintln!("[WARN]  {d}"),
@@ -219,6 +236,7 @@ pub fn catalog() -> Vec<Code> {
     all.extend_from_slice(crate::extract::code::CODES);
     all.extend_from_slice(crate::triage::code::CODES);
     all.extend_from_slice(crate::time::code::CODES);
+    all.extend_from_slice(crate::provenance::code::CODES);
     all.sort_by_key(|c| c.id);
     all
 }
@@ -248,6 +266,23 @@ pub fn codes_markdown() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_probes_isolate_nested_diagnostics_even_on_unwind() {
+        let _ = drain();
+        let code = catalog()[0];
+        info(code, "outside");
+        let _ = std::panic::catch_unwind(|| probe(|| {
+            info(code, "provisional");
+            probe(|| { info(code, "nested"); });
+            assert_eq!(recorded()[0].message, "provisional");
+            panic!("stop probe");
+        }));
+        let saved = drain();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].message, "outside");
+        assert!(!PROBING.with(|p| p.get()));
+    }
 
     #[test]
     fn codes_are_unique_and_in_range() {

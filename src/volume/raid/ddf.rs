@@ -216,6 +216,17 @@ fn parse(d: &SharedReader) -> Result<Parsed> {
     })
 }
 
+pub(super) fn describe(d: &SharedReader) -> Result<super::MemberInfo> {
+    let member = parse(d)?;
+    // The disk group GUID identifies the sole virtual disk supported here.
+    Ok(super::MemberInfo {
+        id: format!("DDF-{}", super::hex(&member.identity[..24])),
+        count: member.n,
+        slot: member.slot,
+        geometry: member.geometry,
+    })
+}
+
 /// Assemble one single-VD, 512-byte-sector DDF 1.2 RAID 5 acquisition.
 pub fn assemble_ddf(disks: &[SharedReader], policy: Policy) -> Result<Array> {
     let first = parse(

@@ -36,6 +36,9 @@ pub mod code {
 /// One logical volume of a volume group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogicalVolume {
+    pub vg_id: String,
+    /// Parent name from LVM metadata. Never inferred from the LV name or time.
+    pub origin: Option<String>,
     pub vg: String,
     pub name: String,
     pub size: u64,
@@ -119,9 +122,37 @@ struct Candidate {
 pub struct LvmSet {
     members: HashMap<PathBuf, HashMap<u64, (Arc<VolumeGroup>, bool)>>,
     paths: Vec<PathBuf>,
+    // A pure PV owned by another reader has no independent tree to walk.
+    // Keep mixed disks, including those with their own encrypted partitions.
+    companions: std::collections::HashSet<PathBuf>,
 }
 
 impl LvmSet {
+    /// Index only images in a mixed CLI or GUI selection. A lone image uses
+    /// the normal single-image path, without probing its partitions twice.
+    pub fn for_inputs<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Self {
+        let paths: Vec<_> = paths.into_iter().collect();
+        if paths.len() < 2 { return Self::default(); }
+        let images: Vec<_> = paths.into_iter().filter(|p| p.is_file() && crate::evidence::image_input(p)).collect();
+        if images.len() < 2 { return Self::default(); }
+        Self::scan(images)
+    }
+
+    /// True only when the image contributes exclusively to groups already
+    /// traversed elsewhere in this selection. Its reader remains in the set.
+    pub fn companion(&self, path: &Path) -> bool {
+        self.companions.contains(path)
+    }
+
+    /// Folders, individual files and archives retain their original semantics.
+    pub fn open_item(&self, path: &Path, opts: &crate::OpenOptions) -> crate::Result<crate::Evidence> {
+        if self.members.contains_key(path) {
+            crate::Evidence::open_in_set(path, opts, self)
+        } else {
+            crate::Evidence::open(path, opts)
+        }
+    }
+
     /// Scan exactly the supplied paths. Invalid disks are still reported by
     /// the regular image worker and cannot contribute any physical volumes.
     pub fn scan<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Self {
@@ -130,9 +161,14 @@ impl LvmSet {
         paths.dedup();
         let mut keys = Vec::new();
         let mut pvs = Vec::new();
+        let mut pure = Vec::new();
         for path in paths {
             let Ok(disk) = crate::source::open_image(path) else { continue };
-            for v in volume::list_volumes(&disk.reader) {
+            let volumes = volume::list_volumes(&disk.reader);
+            if !volumes.is_empty() && volumes.iter().all(|v| v.kind == VolumeKind::Lvm) {
+                pure.push((path.to_owned(), volumes.len()));
+            }
+            for v in volumes {
                 if v.kind == VolumeKind::Lvm {
                     keys.push((path.to_owned(), v.offset));
                     pvs.push((v.reader(&disk.reader), format!("{} @0x{:X}", path.display(), v.offset)));
@@ -145,6 +181,12 @@ impl LvmSet {
             for (n, &index) in vg.source_indices().iter().enumerate() {
                 let (path, offset) = &keys[index];
                 set.members.entry(path.clone()).or_default().insert(*offset, (Arc::clone(&vg), n == 0));
+            }
+        }
+        for (path, count) in pure {
+            if set.members.get(&path).is_some_and(|members|
+                members.len() == count && members.values().all(|(_, owner)| !owner)) {
+                set.companions.insert(path);
             }
         }
         set
@@ -302,7 +344,9 @@ impl VolumeGroup {
                 kind = volume::sniff(view,0);
             }
             if let Some(view) = reader {readers.insert(name.clone(),view);}
-            lvs.push(LogicalVolume {vg:vg_name.clone(),name,size,kind});
+            let origin = lv.segments.first().filter(|s| s.kind == "thin").and_then(|s| s.origin.as_ref())
+                .filter(|o| !o.is_empty() && *o != &name && lv.segments.iter().all(|s| s.origin.as_ref() == Some(*o))).cloned();
+            lvs.push(LogicalVolume {vg:vg_name.clone(),vg_id:vg_id.clone(),origin,name,size,kind});
         }
         lvs.sort_by(|a,b| a.name.cmp(&b.name));
         let vg = VolumeGroup {sources,issues,vg_name:vg_name.clone(),vg_id,pvs,lvs,readers};
@@ -402,7 +446,7 @@ mod tests {
 
     #[test]
     fn names_are_sanitised_for_folders() {
-        let lv = LogicalVolume { vg: "ubuntu-vg".into(), name: "root/odd name".into(), size: 10, kind: VolumeKind::Ext };
+        let lv = LogicalVolume { vg_id: "id".into(), origin: None, vg: "ubuntu-vg".into(), name: "root/odd name".into(), size: 10, kind: VolumeKind::Ext };
         assert_eq!(lv.dir_name(2), "partition_2_lvm_ubuntu-vg_root_odd_name");
         assert_eq!(lv.label(), "ubuntu-vg/root/odd name");
     }

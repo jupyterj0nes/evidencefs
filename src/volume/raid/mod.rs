@@ -187,30 +187,65 @@ impl Geometry {
     }
 }
 
+/// A validated MD or DDF slot. Always validate the full set with open_members
+/// before reading it, even if the group identifiers and slot counts match.
+#[derive(Clone, Debug)]
+pub struct MemberInfo {
+    pub id: String,
+    pub slot: usize,
+    pub count: usize,
+    pub geometry: Geometry,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut text, b| {
+        let _ = write!(text, "{b:02x}");
+        text
+    })
+}
+
+fn candidate(disk: &SharedReader) -> Result<Option<SharedReader>> {
+    if ddf::detected(disk) || inspect(disk)?.is_some() {
+        return Ok(Some(disk.clone()));
+    }
+    let mut candidate = None;
+    for v in crate::volume::list_volumes(disk) {
+        if v.offset == 0 {
+            continue;
+        }
+        let part = v.reader(disk);
+        if inspect(&part)?.is_some() && candidate.replace(part).is_some() {
+            return Err(error(RAID_AMBIGUOUS, "multiple MD partitions"));
+        }
+    }
+    Ok(candidate)
+}
+
+/// Discover a whole-disk member or the sole MD partition on a disk.
+pub fn member_info(disk: &SharedReader) -> Result<Option<MemberInfo>> {
+    let Some(part) = candidate(disk)? else {
+        return Ok(None);
+    };
+    if ddf::detected(&part) {
+        return ddf::describe(&part).map(Some);
+    }
+    Ok(inspect(&part)?.map(|m| MemberInfo {
+        id: format!("MD-{}", hex(&m.uuid)),
+        slot: m.slot,
+        count: m.count,
+        geometry: m.geometry,
+    }))
+}
+
 /// One acquisition, possibly partition images. A disk with several MD
 /// partitions is ambiguous here. Supply bounded views to assemble_md instead.
 pub fn open_members(paths: &[std::path::PathBuf], policy: Policy) -> Result<Array> {
     let mut disks = Vec::new();
     for path in paths {
         let disk = crate::source::open_image(path)?.reader;
-        if ddf::detected(&disk) || inspect(&disk)?.is_some() {
-            disks.push(disk);
-            continue;
-        }
-        let mut candidate = None;
-        for v in crate::volume::list_volumes(&disk) {
-            if v.offset == 0 {
-                continue;
-            }
-            let part = v.reader(&disk);
-            if inspect(&part)?.is_some() && candidate.replace(part).is_some() {
-                return Err(error(
-                    RAID_AMBIGUOUS,
-                    format!("{} has multiple MD partitions", path.display()),
-                ));
-            }
-        }
-        disks.push(candidate.ok_or_else(|| error(RAID_HEADER, path.display().to_string()))?);
+        disks
+            .push(candidate(&disk)?.ok_or_else(|| error(RAID_HEADER, path.display().to_string()))?);
     }
     if disks.first().is_some_and(ddf::detected) {
         assemble_ddf(&disks, policy)
