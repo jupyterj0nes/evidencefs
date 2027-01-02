@@ -23,7 +23,7 @@ use std::sync::Mutex;
 use crate::archive::{code, ArchiveKind};
 use crate::diag;
 use crate::error::{Error, Result};
-use crate::fs::{code as fscode, escapes, join, normalize, Entry, EntryKind, FileSystem, FsKind, Progress, Sink};
+use crate::fs::{code as fscode, escapes, join, normalize, normalize_posix, Entry, EntryKind, FileSystem, FsKind, Progress, Sink};
 use crate::time::{Timestamp, Timestamps};
 
 /// Bytes read from the archive per lock when a member is copied out.
@@ -159,7 +159,7 @@ impl TarFs {
             }
             let offset = entry.raw_file_position();
             let declared = entry.size();
-            let link = entry.link_name().ok().flatten().map(|p| p.to_string_lossy().replace('\\', "/"));
+            let link = entry.link_name_bytes().map(|p| String::from_utf8_lossy(&p).into_owned());
             let kind = if ty.is_dir() {
                 EntryKind::Dir
             } else if ty.is_symlink() {
@@ -280,32 +280,37 @@ impl TarFs {
         if escapes(path) {
             return Err(Error::recorded(fscode::FS_PATH_ESCAPES, path.to_string()));
         }
-        let norm = normalize(path);
-        if norm == "/" || self.members.contains_key(&norm) || self.dirs.contains_key(&norm) {
-            return Ok(norm);
+        // A backslash can be a literal byte in a tar name. Preserve that
+        // spelling first, with Windows-style lookup only as a fallback.
+        let literal = normalize_posix(path);
+        let fallback = path.contains('\\').then(|| normalize(path));
+        for norm in std::iter::once(literal).chain(fallback) {
+            if norm == "/" || self.members.contains_key(&norm) || self.dirs.contains_key(&norm) {
+                return Ok(norm);
+            }
+            if let Some(p) = self.folded.get(&norm.to_lowercase()) {
+                return Ok(p.clone());
+            }
         }
-        match self.folded.get(&norm.to_lowercase()) {
-            Some(p) => Ok(p.clone()),
-            None => Err(Error::new(fscode::FS_NOT_FOUND, path.to_string())),
-        }
+        Err(Error::new(fscode::FS_NOT_FOUND, path.to_string()))
     }
 
     fn entry_for(&self, norm: &str) -> Entry {
         match self.members.get(norm) {
             Some(m) if self.dirs.contains_key(norm) && m.kind != EntryKind::Dir => {
                 // A file and a directory of the same name: the directory (it has content).
-                let mut e = Entry::new(norm, EntryKind::Dir);
+                let mut e = Entry::posix(norm, EntryKind::Dir);
                 e.times = m.times;
                 e
             }
             Some(m) => {
-                let mut e = Entry::new(norm, m.kind);
+                let mut e = Entry::posix(norm, m.kind);
                 e.size = if m.kind == EntryKind::File { m.size } else { 0 };
                 e.times = m.times;
                 e.link_target = m.link_target.clone();
                 e
             }
-            None => Entry::new(norm, EntryKind::Dir),
+            None => Entry::posix(norm, EntryKind::Dir),
         }
     }
 
@@ -423,7 +428,11 @@ fn safe_path(raw: &str) -> Option<String> {
         return None;
     }
     let mut depth = 0i32;
-    for c in unified.split('/') {
+    // Check both interpretations for traversal, but only slash separates tar names.
+    if escapes(raw) {
+        return None;
+    }
+    for c in raw.split('/') {
         match c {
             "" | "." => {}
             ".." => {
@@ -435,7 +444,7 @@ fn safe_path(raw: &str) -> Option<String> {
             _ => depth += 1,
         }
     }
-    Some(normalize(&unified))
+    Some(normalize_posix(raw))
 }
 
 /// A name that climbs out of the archive, kept visible: `..` components become `__`, the
@@ -574,6 +583,33 @@ mod tests {
         let big: Vec<u8> = (0..(CHUNK as u32 * 2 + 777)).map(|i| (i % 251) as u8).collect();
         v.extend(raw("data/big.bin", &big, b'0', "", 1_700_000_009, None));
         finish(v)
+    }
+
+    #[test]
+    fn tar_systemd_escape_and_directory_are_distinct() {
+        let d = tmp("literal");
+        let p = d.join("literal.tar");
+        let name = r"units/a\x2db.slice";
+        let mut bytes = raw(name, b"literal", b'0', "", 0, None);
+        bytes.extend(raw("units/a/x2db.slice", b"nested", b'0', "", 0, None));
+        bytes.extend(raw("hard", b"", b'1', name, 0, Some(0)));
+        bytes.extend(raw("sym", b"", b'2', name, 0, None));
+        std::fs::write(&p, finish(bytes)).unwrap();
+        let fs = TarFs::open(&p).unwrap();
+        assert_eq!(fs.metadata(name).unwrap().name, r"a\x2db.slice");
+        assert_eq!(fs.metadata("/sym").unwrap().link_target.as_deref(), Some(name));
+        assert_eq!(fs.read("/hard", None, 10).unwrap(), b"literal");
+        assert_eq!(fs.read(r"units\a\x2db.slice", None, 10).unwrap(), b"nested");
+        let files = find(&fs, "/units", &[Glob::new("*.slice").unwrap()], &WalkOptions::default());
+        assert_eq!(files.len(), 2);
+        for file in files {
+            let expected: &[u8] = if file.path == format!("/{name}") { b"literal" } else { b"nested" };
+            assert_eq!(fs.read(&file.path, None, 10).unwrap(), expected);
+        }
+        assert!(safe_path(r"..\x").is_none());
+        assert!(safe_path(r"a\b/../../x").is_none());
+        drop(fs);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

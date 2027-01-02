@@ -186,7 +186,13 @@ pub(crate) fn image_input(path: &Path) -> bool {
     source::is_image_file(path) && !source::is_secondary_image_segment(path) || (archive::kind_by_extension(path).is_none() && (source::sniff_image(path).is_some() || source::sniff_raw(path)))
 }
 
+mod single;
+
 impl Evidence {
+    fn empty(path: &Path) -> Self {
+        Self { path: path.to_path_buf(), kind: EvidenceKind::Folder, image: None, volumes: Vec::new(), mounts: Vec::new(), triage: None, single_file: None, temp: None, extra_images: Vec::new(), mount_disks: Vec::new(), assembled:false, coordinates:Default::default() }
+    }
+
     /// Resolve the reader that supplied an artifact. Nested archives inherit
     /// their physical mount. An ambiguous parent cannot establish a location.
     pub fn origin_prefix(&self, index: usize) -> Option<std::sync::Arc<str>> {
@@ -266,7 +272,7 @@ impl Evidence {
 
     fn open_inner(path: &Path, opts: &OpenOptions, set: Option<&crate::LvmSet>) -> Result<Self> {
         let meta = std::fs::metadata(path).map_err(|e| Error::recorded(code::EVIDENCE_NOT_FOUND, format!("{}: {e}", path.display())))?;
-        let mut ev = Evidence { path: path.to_path_buf(), kind: EvidenceKind::Folder, image: None, volumes: Vec::new(), mounts: Vec::new(), triage: None, single_file: None, temp: None, extra_images: Vec::new(), mount_disks: Vec::new(), assembled:false, coordinates:Default::default() };
+        let mut ev = Self::empty(path);
         if meta.is_dir() {
             ev.kind = EvidenceKind::Folder;
             let fs = fs::folder::FolderFs::open(path)?;
@@ -567,6 +573,17 @@ impl Evidence {
         use fs::cortexfs::{self, CortexOnlineFs};
         if !matches!(self.kind, EvidenceKind::Folder | EvidenceKind::Archive(ArchiveKind::Zip)) || self.mounts.is_empty() {
             return;
+        }
+        // A full host-folder listing can contain millions of unrelated files.
+        // Discover the few candidate table/archive names before reading metadata.
+        if self.mounts[0].fs.kind() == FsKind::Folder {
+            let folder = self.mounts[0].fs.as_ref();
+            let names = folder.child_kinds("/").unwrap_or_default().into_iter()
+                .filter(|(_, k)| *k == fs::EntryKind::Dir)
+                .flat_map(|(dir, _)| folder.child_kinds(&dir).unwrap_or_default())
+                .filter(|(_, k)| *k == fs::EntryKind::File)
+                .map(|(path, _)| path);
+            if !triage::cortex_online_members(names) { return; }
         }
         // one folder per collector at the top: its table, or its files in a zip
         let mut members: Vec<Entry> = Vec::new();
@@ -1103,6 +1120,17 @@ mod cortex_online_tests {
             ("uname/uname.csv", "host_name,sysname\nweb01,Linux\n"),
             ("mount/mount.csv", "host_name,device\n"),
         ];
+        // The extracted package must also pass lightweight folder discovery.
+        let folder = dir.path().join("unpacked");
+        for (sub, archive) in [("cron_files", &cron), ("authorized_keys", &ssh)] {
+            let target = folder.join(sub);
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::copy(archive, target.join(format!("{sub}_{ID}_{ID}.zip"))).unwrap();
+        }
+        let unpacked = Evidence::open(&folder, &OpenOptions::default()).unwrap();
+        assert_eq!(unpacked.mounts[1].label, "cortex_host");
+        assert_eq!(unpacked.mounts[1].fs.read("/etc/passwd", None, 4096).unwrap(), b"root:x:0:0::/root:/bin/sh\n");
+
         let zip = package(dir.path(), &tables, &[("cron_files", cron), ("authorized_keys", ssh)]);
         let _ = crate::diag::drain();
         let ev = Evidence::open(&zip, &OpenOptions::default()).unwrap();

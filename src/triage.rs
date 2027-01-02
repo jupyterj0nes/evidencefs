@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use crate::diag;
-use crate::fs::{join, Entry, EntryKind, FileSystem};
+use crate::fs::{join, EntryKind, FileSystem};
 
 pub mod code {
     crate::codes! {
@@ -106,16 +106,28 @@ pub fn cortex_online_collector(entry: &str) -> Option<&str> {
 /// collector at the top, holding either a table (`.csv`) or the collector's raw files in a
 /// zip named after it. Two collectors' zips, one with two tables, or five tables tell it.
 pub fn is_cortex_online_layout(entries: &[String]) -> bool {
-    let collectors = entries.iter().filter(|n| cortex_online_collector(n).is_some()).count();
-    let tables = entries
-        .iter()
-        .filter(|n| {
-            let n = norm(n);
+    cortex_online_members(entries)
+}
+
+/// Folder discovery can stop as soon as the layout is conclusive.
+pub(crate) fn cortex_online_members(entries: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
+    let (mut collectors, mut tables) = (0, 0);
+    for name in entries {
+        let path = name.as_ref();
+        if path.ends_with(".zip") && cortex_online_collector(path).is_some() {
+            collectors += 1;
+        } else if path.ends_with(".csv") {
+            let n = norm(path);
             let mut parts = n.split('/');
-            matches!((parts.next(), parts.next(), parts.next()), (Some(dir), Some(file), None) if file.ends_with(".csv") && CORTEX_ONLINE_TABLES.contains(&dir))
-        })
-        .count();
-    collectors >= 2 || (collectors >= 1 && tables >= 2) || tables >= 5
+            if matches!((parts.next(), parts.next(), parts.next()), (Some(dir), Some(_), None) if CORTEX_ONLINE_TABLES.contains(&dir)) {
+                tables += 1;
+            }
+        }
+        if collectors >= 2 || (collectors >= 1 && tables >= 2) || tables >= 5 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Detects the collector from the package's path and its member names (top levels are
@@ -286,25 +298,24 @@ fn has_child(fs: &dyn FileSystem, dir: &str, name: &str, want_dir: bool) -> bool
     }
 }
 
-fn is_windows_root(fs: &dyn FileSystem, dir: &str) -> bool {
-    let win = match fs.read_dir(dir) {
-        Ok(list) => list.into_iter().find(|e| e.is_dir() && e.name.eq_ignore_ascii_case("Windows")),
-        Err(_) => None,
-    };
-    let Some(win) = win else { return false };
-    let sys32 = fs.read_dir(&win.path).ok().and_then(|l| l.into_iter().find(|e| e.is_dir() && e.name.eq_ignore_ascii_case("System32")));
-    match sys32 {
-        Some(s) => has_child(fs, &s.path, "config", true) || has_child(fs, &s.path, "winevt", true),
-        None => false,
-    }
+fn subdir<'a>(list: &'a [(String, EntryKind)], name: &str, exact: bool) -> Option<&'a str> {
+    list.iter().find_map(|(path, kind)| {
+        let last = path.rsplit('/').next()?;
+        let matches = if exact { last == name } else { last.eq_ignore_ascii_case(name) };
+        (*kind == EntryKind::Dir && matches).then_some(path.as_str())
+    })
 }
 
-fn is_linux_root(fs: &dyn FileSystem, dir: &str) -> bool {
-    let etc = fs.read_dir(dir).ok().and_then(|l| l.into_iter().find(|e| e.is_dir() && e.name == "etc"));
-    match etc {
-        Some(e) => has_child(fs, &e.path, "passwd", false) || has_child(fs, &e.path, "hostname", false) || has_child(fs, &e.path, "os-release", false),
-        None => false,
-    }
+fn is_windows_root(fs: &dyn FileSystem, list: &[(String, EntryKind)]) -> bool {
+    let Some(win) = subdir(list, "Windows", false) else { return false };
+    let Ok(children) = fs.child_kinds(win) else { return false };
+    let Some(sys32) = subdir(&children, "System32", false) else { return false };
+    has_child(fs, sys32, "config", true) || has_child(fs, sys32, "winevt", true)
+}
+
+fn is_linux_root(fs: &dyn FileSystem, list: &[(String, EntryKind)]) -> bool {
+    let Some(etc) = subdir(list, "etc", true) else { return false };
+    has_child(fs, etc, "passwd", false) || has_child(fs, etc, "hostname", false) || has_child(fs, etc, "os-release", false)
 }
 
 /// Finds the operating system roots in the first `max_depth` levels (the root itself
@@ -313,7 +324,8 @@ pub fn locate_roots(fs: &dyn FileSystem, max_depth: usize) -> Roots {
     let mut roots = Roots::default();
     let mut frontier: Vec<(String, usize)> = vec![("/".to_string(), 0)];
     while let Some((dir, depth)) = frontier.pop() {
-        if is_windows_root(fs, &dir) {
+        let Ok(list) = fs.child_kinds(&dir) else { continue };
+        if is_windows_root(fs, &list) {
             if dir.contains('%') {
                 diag::info(code::TRIAGE_VELOCIRAPTOR_ENCODED, format!("{dir} -> {}", decode_velociraptor(&dir)));
             }
@@ -321,7 +333,7 @@ pub fn locate_roots(fs: &dyn FileSystem, max_depth: usize) -> Roots {
             roots.windows.push(dir.clone());
             continue;
         }
-        if is_linux_root(fs, &dir) {
+        if is_linux_root(fs, &list) {
             diag::info(code::TRIAGE_LINUX_ROOT, dir.clone());
             roots.linux.push(dir.clone());
             continue;
@@ -329,13 +341,10 @@ pub fn locate_roots(fs: &dyn FileSystem, max_depth: usize) -> Roots {
         if depth >= max_depth {
             continue;
         }
-        if let Ok(list) = fs.read_dir(&dir) {
-            // Only a handful of folders are worth descending into at each level.
-            let mut dirs: Vec<Entry> = list.into_iter().filter(|e| e.is_dir()).collect();
-            dirs.sort_by(|a, b| a.name.cmp(&b.name));
-            for d in dirs.into_iter().rev().take(64) {
-                frontier.push((d.path, depth + 1));
-            }
+        let mut dirs: Vec<_> = list.into_iter().filter(|(_, k)| *k == EntryKind::Dir).collect();
+        dirs.sort_by(|a,b| a.0.cmp(&b.0));
+        for (path, _) in dirs.into_iter().rev().take(64) {
+            frontier.push((path, depth + 1));
         }
     }
     roots.windows.sort();
@@ -360,18 +369,17 @@ pub fn linux_hostname(fs: &dyn FileSystem, root: &str) -> Option<String> {
 /// Detects the collector and host name of a mounted folder or zip from its top entries.
 pub fn inspect(fs: &dyn FileSystem, source_name: &str) -> Option<TriageInfo> {
     let mut names: Vec<String> = Vec::new();
-    if let Ok(top) = fs.read_dir("/") {
-        for e in top {
-            names.push(e.path.trim_start_matches('/').to_string());
-            if e.is_dir() {
-                if let Ok(sub) = fs.read_dir(&e.path) {
-                    for s in sub.into_iter().take(200) {
-                        names.push(s.path.trim_start_matches('/').to_string());
-                        if s.is_dir() && names.len() < 2000 {
-                            if let Ok(sub2) = fs.read_dir(&s.path) {
-                                for s2 in sub2.into_iter().take(50) {
-                                    names.push(s2.path.trim_start_matches('/').to_string());
-                                }
+    if let Ok(top) = fs.child_kinds("/") {
+        for (path, kind) in top {
+            names.push(path.trim_start_matches('/').to_string());
+            if kind != EntryKind::Dir { continue; }
+            if let Ok(sub) = fs.child_kinds(&path) {
+                for (p, k) in sub.into_iter().take(200) {
+                    names.push(p.trim_start_matches('/').to_string());
+                    if k == EntryKind::Dir && names.len() < 2000 {
+                        if let Ok(sub2) = fs.child_kinds(&p) {
+                            for (s2, _) in sub2.into_iter().take(50) {
+                                names.push(s2.trim_start_matches('/').to_string());
                             }
                         }
                     }

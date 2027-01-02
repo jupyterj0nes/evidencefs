@@ -78,6 +78,10 @@ impl FolderFs {
         Ok(p)
     }
 
+    fn full_kinds(&self, path: &str) -> Result<Vec<(String, EntryKind)>> {
+        Ok(self.read_dir(path)?.into_iter().map(|e| (e.path, e.kind)).collect())
+    }
+
     fn entry(&self, evidence_path: &str, host: &Path, meta: &std::fs::Metadata) -> Entry {
         let kind = if meta.is_dir() {
             EntryKind::Dir
@@ -174,6 +178,42 @@ impl FileSystem for FolderFs {
         Ok(out)
     }
 
+    fn child_kinds(&self, path: &str) -> Result<Vec<(String, EntryKind)>> {
+        let host = self.host_path(path)?;
+        let meta = std::fs::symlink_metadata(&host)
+            .map_err(|e| Error::recorded(code::FOLDER_METADATA, format!("{path}: {e}")))?;
+        if !meta.is_dir() {
+            return Err(Error::new(fscode::FS_NOT_A_DIR, path.to_string()));
+        }
+        let dir = normalize(path);
+        let mut entries = Vec::new();
+        let rd = std::fs::read_dir(host)
+            .map_err(|e| Error::recorded(code::FOLDER_READ, format!("{path}: {e}")))?;
+        for item in rd {
+            // Fall back to the full listing for exceptional names or I/O errors
+            // so that diagnostics and path handling agree with read_dir.
+            let Ok(item) = item else { return self.full_kinds(path) };
+            let name = item.file_name();
+            let Some(name) = name.to_str() else { return self.full_kinds(path) };
+            if name.contains('\\') {
+                return self.full_kinds(path);
+            }
+            let Ok(ty) = item.file_type() else { return self.full_kinds(path) };
+            let kind = if ty.is_dir() {
+                EntryKind::Dir
+            } else if ty.is_symlink() {
+                EntryKind::Symlink
+            } else if ty.is_file() {
+                EntryKind::File
+            } else {
+                EntryKind::Other
+            };
+            entries.push((join(&dir, name), kind));
+        }
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok(entries)
+    }
+
     fn fill_page(
         &self,
         path: &str,
@@ -194,9 +234,12 @@ impl FileSystem for FolderFs {
 
     fn copy_to(&self, path: &str, stream: Option<&str>, sink: Sink<'_>, progress: Option<Progress<'_>>) -> Result<u64> {
         let host = self.host_path(path)?;
-        let meta = self.metadata(path)?;
-        if meta.kind != EntryKind::File {
-            return Err(Error::new(if meta.kind == EntryKind::Symlink { fscode::FS_SYMLINK_NOT_FOLLOWED } else { fscode::FS_NOT_A_FILE }, path.to_string()));
+        let meta = std::fs::symlink_metadata(&host).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound { Error::new(fscode::FS_NOT_FOUND, path.to_string()) }
+            else { Error::recorded(code::FOLDER_METADATA, format!("{path}: {e}")) }
+        })?;
+        if !meta.is_file() {
+            return Err(Error::new(if meta.is_symlink() { fscode::FS_SYMLINK_NOT_FOLLOWED } else { fscode::FS_NOT_A_FILE }, path.to_string()));
         }
         let host = match stream {
             // A host NTFS stream is addressed as name:stream.
@@ -204,9 +247,11 @@ impl FileSystem for FolderFs {
             _ => host,
         };
         let mut f = std::fs::File::open(&host).map_err(|e| Error::recorded(if stream.is_some() { fscode::FS_STREAM_NOT_FOUND } else { code::FOLDER_READ }, format!("{path}: {e}")))?;
-        let total = meta.size;
+        let total = meta.len();
         let mut done = 0u64;
-        let mut buf = vec![0u8; 1 << 20];
+        // An alternate stream can be larger than its base file.
+        let capacity = if stream.is_some_and(|s| !s.is_empty()) { 128 << 10 } else { total.clamp(1, 128 << 10) };
+        let mut buf = vec![0u8; capacity as usize];
         let mut progress = progress;
         loop {
             let n = f.read(&mut buf).map_err(|e| Error::recorded(code::FOLDER_READ, format!("{path}: after {done} bytes: {e}")))?;
@@ -325,6 +370,29 @@ pub(crate) mod tests {
         let found = find(&fs, "/", &[Glob::new("sub/**/c.txt").unwrap()], &WalkOptions::default());
         assert_eq!(found.len(), 1);
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn discovery_and_streamed_reads_match_the_full_listing() {
+        let d = tree("discovery");
+        let fs = FolderFs::open(&d).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(d.join("a.txt"), d.join("a.link")).unwrap();
+        for n in [0, 1, 131071, 131072, 131073, 514001] {
+            let path = format!("sub/{n}.dat");
+            let data: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+            std::fs::write(d.join(&path), &data).unwrap();
+            let mut out = Vec::new();
+            assert_eq!(fs.copy_to(&format!("/{path}"), None, &mut out, None).unwrap(), n as u64);
+            assert_eq!(out, data);
+        }
+        for path in ["/", "/sub", "/sub/deep"] {
+            let full: Vec<_> = fs.read_dir(path).unwrap().into_iter().map(|e| (e.path, e.kind)).collect();
+            assert_eq!(fs.child_kinds(path).unwrap(), full);
+        }
+        #[cfg(unix)]
+        assert!(fs.copy_to("/a.link", None, &mut Vec::new(), None).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

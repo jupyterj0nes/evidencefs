@@ -323,7 +323,7 @@ pub fn normalize(path: &str) -> String {
 
 pub(crate) fn normalize_for(kind: FsKind, path: &str) -> String {
     match kind {
-        FsKind::Ext | FsKind::Xfs => normalize_posix(path),
+        FsKind::Ext | FsKind::Xfs | FsKind::Tar => normalize_posix(path),
         _ => normalize(path),
     }
 }
@@ -406,6 +406,12 @@ pub trait FileSystem {
 
     /// The entries of a directory, sorted by name.
     fn read_dir(&self, path: &str) -> Result<Vec<Entry>>;
+
+    /// Paths and kinds in read_dir order. Layout discovery needs no timestamps,
+    /// stream lists or sizes. Existing readers can use their regular listing.
+    fn child_kinds(&self, path: &str) -> Result<Vec<(String, EntryKind)>> {
+        Ok(self.read_dir(path)?.into_iter().map(|e| (e.path, e.kind)).collect())
+    }
 
     /// Streams the content of a file (or of one of its alternate data streams) into
     /// `sink`, calling `progress` as it goes. Returns the bytes written.
@@ -700,7 +706,7 @@ mod tests {
         let e = Entry::posix(&path, EntryKind::File);
         assert_eq!(e.name, file);
         assert_eq!(e.parent().unwrap(), "/etc/systemd/system");
-        for kind in [FsKind::Ext, FsKind::Xfs] {
+        for kind in [FsKind::Ext, FsKind::Xfs, FsKind::Tar] {
             assert_eq!(normalize_for(kind, &format!("/var/../{file}")), format!("/{file}"));
             assert_eq!(normalize_for(kind, &e.path), path);
         }
